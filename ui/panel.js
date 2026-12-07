@@ -442,6 +442,7 @@ export function mountLoreSensePanel(container, controller) {
     const modeCard = el('div', { className: 'loresense-card' }, [
         el('div', { className: 'loresense-section-head' }, [
             el('span', { className: 'loresense-section-title', text: '驱动模式' }),
+            el('span', { className: 'loresense-hint', text: '自动优先全量 Decision；超大书库可选 Hybrid' }),
         ]),
         segmented,
         el('label', { className: 'loresense-switch-wrap' }, [
@@ -556,9 +557,9 @@ export function mountLoreSensePanel(container, controller) {
     };
     const fDecModel = makeField('Decision Model', 'text', 'gemini-decision-1 或 subq-snap-1.2', 'decisionModel');
 
-    const fLlmBase = makeField('意图拆解 LLM Base URL', 'text', 'https://api.openai.com/v1', 'llmBase');
-    const fLlmKey = makeField('意图拆解 LLM Key', 'password', 'sk-...', 'llmKey');
-    const fLlmModel = makeField('意图拆解 LLM Model', 'text', '留空或填模型名', 'llmModel');
+    const fLlmBase = makeField('旁路 LLM Base URL', 'text', 'https://api.openai.com/v1', 'llmBase');
+    const fLlmKey = makeField('旁路 LLM API Key', 'password', 'sk-...', 'llmKey');
+    const fLlmModel = makeField('旁路 LLM Model', 'text', '留空或填模型名', 'llmModel');
     const fMaxTokens = makeField('max_tokens（留空沿用原生上限）', 'number', '留空默认不传', 'maxTokens');
     const fTemperature = makeField('temperature（留空沿用模型默认）', 'number', '留空默认不传', 'temperature');
     fTemperature.input.step = '0.1';
@@ -590,7 +591,7 @@ export function mountLoreSensePanel(container, controller) {
     const fHybridCap = makeLimitField('Hybrid 送 Decision 上限（默认 40，0=不限）', '40', 'hybridDecisionCap');
 
     const fDepth = makeField('注入深度 @D（保 Prompt Cache）', 'number', '3', 'depth', true);
-    const fTimeout = makeField('超时熔断 (ms)', 'number', '2500', 'timeoutMs', true);
+    const fTimeout = makeField('超时熔断 (ms)', 'number', '8000', 'timeoutMs', true);
     const fVibe = makeField('防出戏阈值 (vibe)', 'number', '0.25', 'vibeFloor', true);
     fVibe.input.step = '0.05';
     fVibe.input.min = '0';
@@ -626,7 +627,7 @@ export function mountLoreSensePanel(container, controller) {
                 el('div', { className: 'loresense-grid-2' }, [fDecKey.wrap, fDecModel.wrap]),
             ]),
             el('div', { className: 'loresense-field-group' }, [
-                el('div', { className: 'loresense-field-group-title', text: '1-Shot 意图拆解轻量 LLM（可选）' }),
+                el('div', { className: 'loresense-field-group-title', text: '旁路 LLM（用于「建 Skill」与 1-Shot 意图拆解，可选）' }),
                 fLlmBase.wrap,
                 el('div', { className: 'loresense-grid-2' }, [fLlmKey.wrap, fLlmModel.wrap]),
                 el('div', { className: 'loresense-grid-3' }, [fMaxTokens.wrap, fTemperature.wrap, fReasoning.wrap]),
@@ -702,7 +703,7 @@ export function mountLoreSensePanel(container, controller) {
         fScanCardMax.input.value = lim.scanCardMaxChars ?? '';
         fHybridCap.input.value = lim.hybridDecisionCap ?? '';
         fDepth.input.value = String(cfg.depth ?? 3);
-        fTimeout.input.value = String(cfg.timeoutMs ?? 2500);
+        fTimeout.input.value = String(cfg.timeoutMs ?? 8000);
         fVibe.input.value = String(cfg.vibeFloor ?? 0.25);
 
         // Render worldbook chips
