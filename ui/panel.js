@@ -229,10 +229,9 @@ export function mountStatusCapsule(hostEl, controller) {
         const mutedIds = new Set(Array.isArray(snapshot.mutedIds) ? snapshot.mutedIds.map(String) : []);
         const engineName = ENGINE_LABELS[snapshot.modeUsed] || snapshot.modeUsed || 'Local';
         const reusedTag = snapshot.reused ? ' · Swipe缓存' : '';
-        const intentTag = snapshot.intentRewrite?.used ? ' · 意图拆解' : '';
 
         label.textContent = hits.length > 0
-            ? `LoreSense · 命中 ${hits.length} 条 (${fmtSec(snapshot.tookMs)} · ${engineName}${intentTag}${reusedTag})`
+            ? `LoreSense · 命中 ${hits.length} 条 (${fmtSec(snapshot.tookMs)} · ${engineName}${reusedTag})`
             : `LoreSense · 本轮未触发新条目 (${fmtSec(snapshot.tookMs)} · ${engineName})`;
 
         const nodes = [];
@@ -244,12 +243,6 @@ export function mountStatusCapsule(hostEl, controller) {
             if (trace.skippedExternalCount > 0) bits.push(`跳过外部索引 ${trace.skippedExternalCount} 条`);
             if (bits.length) nodes.push(el('div', { className: 'loresense-hint', text: bits.join(' · ') }));
             if (trace.fallbackNote) nodes.push(el('div', { className: 'loresense-toast', dataset: { tone: 'error' }, text: trace.fallbackNote }));
-        }
-        if (snapshot.intentRewrite?.used) {
-            nodes.push(el('div', {
-                className: 'loresense-toast',
-                text: `意图拆解：${snapshot.intentRewrite.intent || ''}${snapshot.intentRewrite.entities?.length ? ` [${snapshot.intentRewrite.entities.join('、')}]` : ''}`,
-            }));
         }
 
         if (hits.length === 0) {
@@ -438,20 +431,12 @@ export function mountLoreSensePanel(container, controller) {
         return btn;
     }));
 
-    const intentRewriteInput = el('input', { type: 'checkbox' });
     const modeCard = el('div', { className: 'loresense-card' }, [
         el('div', { className: 'loresense-section-head' }, [
             el('span', { className: 'loresense-section-title', text: '驱动模式' }),
             el('span', { className: 'loresense-hint', text: '自动优先全量 Decision；超大书库可选 Hybrid' }),
         ]),
         segmented,
-        el('label', { className: 'loresense-switch-wrap' }, [
-            el('span', { className: 'loresense-switch' }, [
-                intentRewriteInput,
-                el('span', { className: 'loresense-switch-track' }),
-            ]),
-            el('span', { className: 'loresense-switch-label', text: '开启 1-shot 轻量 LLM 意图拆解（吃透潜台词与隐喻）' }),
-        ]),
     ]);
 
     // 4. Safety Char Ceiling Pills (never hard-pinches context)
@@ -627,7 +612,7 @@ export function mountLoreSensePanel(container, controller) {
                 el('div', { className: 'loresense-grid-2' }, [fDecKey.wrap, fDecModel.wrap]),
             ]),
             el('div', { className: 'loresense-field-group' }, [
-                el('div', { className: 'loresense-field-group-title', text: '旁路 LLM（用于「建 Skill」与 1-Shot 意图拆解，可选）' }),
+                el('div', { className: 'loresense-field-group-title', text: '旁路 LLM（用于一次性增量「建 Skill」，可选）' }),
                 fLlmBase.wrap,
                 el('div', { className: 'loresense-grid-2' }, [fLlmKey.wrap, fLlmModel.wrap]),
                 el('div', { className: 'loresense-grid-3' }, [fMaxTokens.wrap, fTemperature.wrap, fReasoning.wrap]),
@@ -664,7 +649,6 @@ export function mountLoreSensePanel(container, controller) {
     ]);
 
     enabledInput.addEventListener('change', () => controller.onUpdateConfig?.({ enabled: enabledInput.checked }));
-    intentRewriteInput.addEventListener('change', () => controller.onUpdateConfig?.({ llmIntentRewrite: intentRewriteInput.checked }));
 
     panel.append(headerCard, toastBox, booksCard, modeCard, budgetCard, sandboxCard, advancedDetails);
 
@@ -672,7 +656,6 @@ export function mountLoreSensePanel(container, controller) {
         const cfg = state.config || {};
         lastConfig = cfg;
         enabledInput.checked = Boolean(cfg.enabled);
-        intentRewriteInput.checked = Boolean(cfg.llmIntentRewrite);
 
         const engKey = detectEngineKey(cfg);
         engineBadge.dataset.engine = engKey;

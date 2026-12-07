@@ -28,7 +28,6 @@ const PROMPT_TAG = 'loresense_worldbook';
 const DEFAULT_CONFIG = {
     enabled: true,
     mode: 'auto',
-    llmIntentRewrite: false,
     maxTotalChars: 16000,
     depth: 3,
     timeoutMs: 8000,
@@ -259,7 +258,6 @@ globalThis.loreSenseGenerateInterceptor = async function loreSenseGenerateInterc
             tookMs: result.tookMs,
             modeUsed: result.modeUsed,
             reused: result.reused,
-            intentRewrite: result.intentRewrite,
             mutedIds: result.nextRuntimeState.mutedIds,
             reason: result.reason,
             trace: result.trace,
@@ -364,7 +362,7 @@ function createUiController() {
         async onBuildSkillMeta({ signal = null, onProgress = null } = {}) {
             const cfg = getConfig();
             if (!cfg.llmBase || !cfg.llmModel) {
-                throw new Error('请先在高级设置中配置意图/Skill 拆解 LLM 的 Base URL 与 Model');
+                throw new Error('请先在高级配置中填写旁路 LLM 的 Base URL 与 Model');
             }
             const allBooks = await loadAllBooks();
             const enabledSet = new Set(cfg.enabledBookIds || []);

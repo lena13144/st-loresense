@@ -17,7 +17,7 @@ Reads native SillyTavern World Info (`worldbook.json` and Character Card V2) dir
 
 - **No Keyword Gatekeeping**: In `rerank`, `decision`, or `hybrid` modes, every active green-dot entry is evaluated semantically. Exact keyword hits act as a boost, never a barrier.
 - **Whole-Entry Injection, Zero Truncation**: Never slices individual worldbook entries mid-sentence and imposes no artificial small entry count cap—relevant entries are injected verbatim up to a generous safety ceiling (`16k / 32k / Unlimited`).
-- **0-LLM Fast Path + Optional 1-Shot Intent Rewrite**: Runs with zero generative LLM calls by default, with an optional 1-shot lightweight intent rewriter to unpack dense roleplay subtext before semantic scoring.
+- **0-LLM Runtime + One-Time Skill Builder**: Runs with zero generative LLM calls per turn (full-catalog Decision 3D gating); optionally uses a sidecar LLM offline to incrementally build & cache concise Skill summaries (`description` + `triggerWhen`) for plain worldbooks.
 - **Prompt Cache Protection**: Injects dynamic entries at `Depth 3` by default so your main model's System Prompt KV Cache stays intact.
 - **Resilient Runtime**: 8s timeout circuit breaker (silent fallback to local lexical + BM25F), Decision-first `auto` mode, native `ACU_SKILL_META` support + incremental LLM Skill builder, automatic skipping of external DB/machine-ID entries, Decision multi-key round-robin & instant 429 failover, 0ms Swipe cache (preserves `sticky`/`cooldown` on regenerations), `NOT_ANY` hard guardrails, and ReDoS-safe regex handling.
 
@@ -32,7 +32,7 @@ https://github.com/lena13144/st-loresense
 ## Quick Verification
 
 ```bash
-# Run the 18-scenario automated test suite (Node.js 18+, zero deps)
+# Run the 17-scenario automated test suite (Node.js 18+, zero deps)
 node tests/run_tests.mjs
 
 # Preview the interactive UI & side-by-side comparison demo

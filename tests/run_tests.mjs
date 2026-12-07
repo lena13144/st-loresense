@@ -16,7 +16,7 @@ import {
     buildLinkGraph,
     buildScanCardText,
 } from '../engine/worldbook_adapter.js';
-import { buildRpQuery, rewriteIntentWithLlm } from '../engine/query_builder.js';
+import { buildRpQuery } from '../engine/query_builder.js';
 import { mergeCachedSkillMeta, generateWorldbookSkillMeta } from '../engine/skill_builder.js';
 import {
     computeBm25Scores,
@@ -269,53 +269,6 @@ test('Test 7: Hybrid 模式——日常闲聊下黑历史因 vibe < 0.25 被防�
     assert.ok(res.dropped.some((d) => d.id === 'demo:9' && d.reason.includes('氛围')));
 });
 
-test('Test 8: 1-shot LLM 意图拆解——潜台词改写后精准召回目标世界书', async () => {
-    const parsed = parseWorldbookJson(DEMO_RAW, { bookId: 'demo' });
-    const subtext = '他伸手按住腰间那块缠着褪色灰布的冰凉老伙计，准备一剑劈开眼前的以太屏障。';
-
-    let llmCalls = 0;
-    const mockFetch = async () => {
-        llmCalls++;
-        return createJsonResponse({
-            choices: [{
-                message: {
-                    content: JSON.stringify({
-                        entities: ['霜鸣刃'],
-                        intent: '角色准备拔出佩剑霜鸣刃斩断以太结界',
-                        vibe: '紧张战斗',
-                    }),
-                },
-            }],
-        });
-    };
-
-    const rw = await rewriteIntentWithLlm(subtext, {
-        baseUrl: 'https://mock-llm.local/v1',
-        apiKey: 'sk',
-        model: 'gpt-4o-mini',
-    }, { fetchImpl: mockFetch });
-    assert.equal(rw.used, true);
-    assert.ok(rw.entities.includes('霜鸣刃'));
-
-    llmCalls = 0;
-    clearSwipeCache();
-    const res = await runSemanticWorldbookSearch({
-        entries: parsed.entries,
-        chatMessages: [{ is_user: true, name: '林雾', mes: subtext }],
-        config: {
-            mode: 'local',
-            llmIntentRewrite: true,
-            llmBase: 'https://mock-llm.local/v1',
-            llmKey: 'sk',
-            llmModel: 'gpt-4o-mini',
-        },
-        fetchImpl: mockFetch,
-    });
-
-    assert.equal(llmCalls, 1);
-    assert.ok(res.selected.some((s) => s.id === 'demo:1'), '意图拆解后必须命中佩剑「霜鸣刃」');
-});
-
 test('Test 9: 互斥组 group 竞争仲裁、sticky 续期与 cooldown 冷却状态更新', async () => {
     const parsed = parseWorldbookJson(DEMO_RAW, { bookId: 'demo' });
     clearSwipeCache();
@@ -445,7 +398,7 @@ test('Test 13: 默认不硬编码 max_tokens/temperature/关思考，且 0=不�
     const captureFetch = async (_url, init) => {
         capturedBodies.push(JSON.parse(init.body));
         return createJsonResponse({
-            choices: [{ message: { content: JSON.stringify({ entities: ['霜鸣刃'], intent: '拔剑战斗', vibe: '紧张' }) } }],
+            choices: [{ message: { content: JSON.stringify({ items: [{ uid: '0', description: '霜鸣刃', triggerWhen: '拔剑时触发' }] }) } }],
         });
     };
 
@@ -453,25 +406,32 @@ test('Test 13: 默认不硬编码 max_tokens/temperature/关思考，且 0=不�
     const q = buildRpQuery([{ role: 'user', name: '林雾', mes: longMsg }], { scanDepth: 20 });
     assert.ok(q.qSem.includes(longMsg), '默认不应对对话做静默短截断');
 
-    await rewriteIntentWithLlm(q.qSem, {
-        baseUrl: 'https://mock.local/v1',
-        apiKey: 'sk',
-        model: 'modern-reasoner',
-    }, { fetchImpl: captureFetch });
+    const sampleEntries = [{ uid: '0', title: '霜鸣刃', keys: ['霜鸣刃'], content: longMsg }];
+    await generateWorldbookSkillMeta({
+        entries: sampleEntries,
+        existingCache: {},
+        llmCfg: { baseUrl: 'https://mock.local/v1', apiKey: 'sk', model: 'modern-reasoner' },
+        fetchImpl: captureFetch,
+    });
     const defaultBody = capturedBodies[0];
     assert.equal('max_tokens' in defaultBody, false, '默认严禁发送硬编码 max_tokens');
     assert.equal('temperature' in defaultBody, false, '默认严禁发送硬编码 temperature');
     assert.equal('thinking' in defaultBody, false, '默认严禁关闭思考');
-    assert.ok(defaultBody.messages[1].content.includes(longMsg), '默认不应对输入查询做 1400 字静默截断');
+    assert.ok(defaultBody.messages[1].content.includes(longMsg), '默认不应对条目正文做静默截断');
 
-    await rewriteIntentWithLlm('短查询', {
-        baseUrl: 'https://mock.local/v1',
-        apiKey: 'sk',
-        model: 'modern-reasoner',
-        maxTokens: 512,
-        temperature: 0.3,
-        reasoningEffort: 'medium',
-    }, { fetchImpl: captureFetch });
+    await generateWorldbookSkillMeta({
+        entries: sampleEntries,
+        existingCache: {},
+        llmCfg: {
+            baseUrl: 'https://mock.local/v1',
+            apiKey: 'sk',
+            model: 'modern-reasoner',
+            maxTokens: 512,
+            temperature: 0.3,
+            reasoningEffort: 'medium',
+        },
+        fetchImpl: captureFetch,
+    });
     const explicitBody = capturedBodies[1];
     assert.equal(explicitBody.max_tokens, 512);
     assert.equal(explicitBody.temperature, 0.3);
