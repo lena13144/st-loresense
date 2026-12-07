@@ -58,12 +58,46 @@ function fnv1a64Hex(text) {
     return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
 }
 
-function normalizeMessage(msg, ctx) {
+const DEFAULT_STRIP_TAGS_RE =
+    /<([^\s<>/"'=]*(?:think|thought|cot|reason|analy|scratchpad|monolog|inner_|plan|reflect|ooc|status|hud|panel|style|script|updatevar|tableedit|details|recall|supplement|bbi_image|source_reference|思考|思维|推理|推演|分析|构思|草稿|自检|内心|心里话|独白|幕后|状态栏|面板|变量)[^\s<>/"'=]*)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+
+function stripTaggedBlocks(text, stripTags = '', reasoningDelims = null) {
+    let s = String(text ?? '');
+    const taggedUser = s.match(/<本轮用户输入(?:\s[^>]*)?>([\s\S]*?)<\/本轮用户输入>/i);
+    if (taggedUser) s = taggedUser[1];
+    if (reasoningDelims?.prefix && reasoningDelims?.suffix) {
+        const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        s = s.replace(new RegExp(`${esc(reasoningDelims.prefix)}[\\s\\S]*?${esc(reasoningDelims.suffix)}`, 'gi'), '');
+    }
+    s = s.replace(DEFAULT_STRIP_TAGS_RE, '');
+    if (stripTags) {
+        const names = [];
+        const seen = new Set();
+        for (const part of String(stripTags).split(/[,，;；\s]+/)) {
+            const name = part.trim().replace(/^<\/?/, '').replace(/\/?>$/, '').trim();
+            if (!name) continue;
+            const key = name.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            names.push(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        }
+        if (names.length) {
+            s = s.replace(new RegExp(`<(${names.join('|')})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), '');
+        }
+    }
+    const wrapped = s.match(/以下是用户的本轮输入[：:]\s*([\s\S]*?)(?:\n\s*以下输入的代码为|$)/);
+    if (wrapped) s = wrapped[1];
+    return s
+        .replace(/\[时间约束词\][\s\S]*$/i, '')
+        .replace(/# 记忆召回[\s\S]*$/i, '');
+}
+
+function normalizeMessage(msg, ctx, stripTags = '', reasoningDelims = null) {
     if (!msg || typeof msg !== 'object') return null;
     if (msg.is_system || msg.role === 'system') return null;
     const isUser = Boolean(msg.is_user || msg.role === 'user');
     const rawText = msg.mes ?? msg.content ?? msg.text ?? '';
-    const text = sanitizeSurrogates(resolveReadOnlyMacros(String(rawText), ctx))
+    const text = sanitizeSurrogates(stripTaggedBlocks(resolveReadOnlyMacros(String(rawText), ctx), stripTags, reasoningDelims))
         .replace(/\r\n?/g, '\n')
         .replace(/[ \t]+/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
@@ -166,6 +200,8 @@ export function buildRpQuery(
         aliases = {},
         scanDepth = 2,
         turnMaxChars = 0,
+        stripTags = '',
+        reasoningDelims = null,
     } = {}
 ) {
     const ctx = { charName: String(charName || ''), userName: String(userName || '') };
@@ -174,7 +210,7 @@ export function buildRpQuery(
     const turnCap = resolveOptionalLimit(turnMaxChars, Infinity);
 
     const normalized = (Array.isArray(chatMessages) ? chatMessages : [])
-        .map((m) => normalizeMessage(m, ctx))
+        .map((m) => normalizeMessage(m, ctx, stripTags, reasoningDelims))
         .filter(Boolean);
 
     let latestUserText = '';

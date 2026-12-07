@@ -13,12 +13,14 @@ import {
     matchEntryLexical,
     buildLinkGraph,
     buildScanCardText,
+    isExternalIndexedEntry,
 } from './worldbook_adapter.js';
 import { buildRpQuery, rewriteIntentWithLlm, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAbort } from './query_builder.js';
 
 const RERANK_CHUNK_SIZE = 30;
+const RERANK_DEFAULT_QUERY_MAX_CHARS = 500;
 const DECISION_MAX_QUESTIONS = 120;
-const DEFAULT_TIMEOUT_MS = 2500;
+const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_SWIPE_CACHE_TTL_MS = 120000;
 const MAX_SWIPE_CACHE_ENTRIES = 32;
 const DEFAULT_VIBE_FLOOR = 0.25;
@@ -29,8 +31,8 @@ const DECISION_VIBE_CRITERIA = {
     false: '氛围违和、过重/沉重黑历史打断日常，会出戏',
 };
 const DECISION_NEED_CRITERIA = {
-    true: '主模型下一轮回复若不知道此设定会 OOC 或遗漏关键信息',
-    false: '可忽略的背景噪音，当前无需注入',
+    true: '当前剧情满足触发时机，或主模型下一轮回复需要/能自然用到此设定以保持人设与世界观一致',
+    false: '与当前情节无关的背景噪音，当前无需注入',
 };
 
 /** @type {Map<string, { ts: number, result: object }>} */
@@ -349,7 +351,7 @@ export async function requestDecisionApi(
                     content:
                         '你是世界书门控评估器。仅输出合法 JSON：' +
                         '{"decisions":[{"index":0,"id":"条目id","relevance":0.0,"vibe":0.0,"need":0.0,"reason":"简短理由"}]}。' +
-                        '对输入中每个 [E{index}] 条目评估 relevance(0-1)、vibe(0-1，防日常误弹沉重黑历史出戏)、need(0-1)，不要输出额外说明。',
+                        '对输入中每个 [E{index}] 条目评估 relevance(0-1)、vibe(0-1，防日常误弹沉重黑历史出戏)、need(0-1)。若条目包含「触发时机」，优先对照触发时机与当前剧情的匹配度判断，不要输出额外说明。',
                 },
                 { role: 'user', content: sanitizeSurrogates(String(sharedInput || '')) },
             ],
@@ -443,11 +445,47 @@ function resolveEffectiveMode(config = {}) {
         if (hasRerank) return 'rerank';
         return 'local';
     }
-    // 'auto' or 'zero_llm'
-    if (hasRerank && hasDecision) return 'hybrid';
+    // 'auto' or 'zero_llm': prefer full-catalog Decision over Rerank pre-filter when configured
     if (hasDecision) return 'decision';
     if (hasRerank) return 'rerank';
     return 'local';
+}
+
+function buildRerankQuery(queryBundle, semanticQuery, { intentRewrite = null, maxChars = RERANK_DEFAULT_QUERY_MAX_CHARS } = {}) {
+    if (intentRewrite?.used) {
+        const parts = [];
+        if (intentRewrite.entities?.length) parts.push(`[意图实体] ${intentRewrite.entities.join('、')}`);
+        if (intentRewrite.intent) parts.push(`[核心意图] ${intentRewrite.intent}`);
+        if (intentRewrite.vibe) parts.push(`[当前氛围] ${intentRewrite.vibe}`);
+        if (queryBundle?.latestUserText) parts.push(`[玩家输入] ${queryBundle.latestUserText}`);
+        const concise = parts.join('\n').trim();
+        if (concise) {
+            return Number.isFinite(maxChars) && maxChars > 0 && concise.length > maxChars
+                ? concise.slice(0, maxChars)
+                : concise;
+        }
+    }
+    const base = String(semanticQuery || '').trim();
+    if (!Number.isFinite(maxChars) || maxChars <= 0 || base.length <= maxChars) return base;
+
+    // Cross-encoder rerankers (e.g. bge-reranker-v2-m3 512 tokens) concatenate query + document.
+    // Prioritize latest user input + entities + tail of recent dialogue so long AI prose cannot crowd out the user turn.
+    const latest = String(queryBundle?.latestUserText || '').replace(/\s+/g, ' ').trim();
+    const entities = Array.isArray(queryBundle?.mentionedEntities) ? queryBundle.mentionedEntities : [];
+    const header = entities.length ? `[提及实体] ${entities.slice(0, 12).join('、')}\n` : '';
+    const userPart = latest ? `[本轮输入] ${latest}` : '';
+    const fixedLen = header.length + userPart.length;
+
+    if (fixedLen >= maxChars) {
+        return (header + userPart).slice(0, maxChars);
+    }
+    const tailBudget = maxChars - fixedLen - 12;
+    if (tailBudget >= 60) {
+        const recent = String(queryBundle?.qLex || base).replace(/\s+/g, ' ').trim();
+        const tail = recent.length > tailBudget ? `…${recent.slice(-tailBudget)}` : recent;
+        return `${header}[近期上下文] ${tail}\n${userPart}`.trim();
+    }
+    return `${header}${userPart}`.trim();
 }
 
 /**
@@ -548,6 +586,7 @@ export async function runSemanticWorldbookSearch({
     const vibeFloor = Number.isFinite(Number(config.vibeFloor)) ? Number(config.vibeFloor) : DEFAULT_VIBE_FLOOR;
     const chunkSize = resolveOptionalLimit(lim.rerankChunkSize ?? config.rerankChunkSize ?? config.chunkSize, RERANK_CHUNK_SIZE);
     const scanCardMaxChars = resolveOptionalLimit(lim.scanCardMaxChars ?? config.scanCardMaxChars, 2000);
+    const rerankQueryMaxChars = resolveOptionalLimit(lim.rerankQueryMaxChars ?? config.rerankQueryMaxChars, RERANK_DEFAULT_QUERY_MAX_CHARS);
     const turnMaxChars = resolveOptionalLimit(lim.turnMaxChars ?? config.turnMaxChars, Infinity);
     const hybridDecisionCap = resolveOptionalLimit(lim.hybridDecisionCap ?? config.hybridDecisionCap, 40);
     const linkMaxSeeds = resolveOptionalLimit(lim.linkMaxSeeds ?? config.linkMaxSeeds, 24);
@@ -567,6 +606,7 @@ export async function runSemanticWorldbookSearch({
     const activeEntries = [];
     const activeStickyEntries = [];
     const entryMap = new Map();
+    let skippedExternalCount = 0;
 
     entries.forEach((entry, idx) => {
         if (!entry || entry.disabled || entry.disable) return;
@@ -586,6 +626,11 @@ export async function runSemanticWorldbookSearch({
                 scores: { rel: 1, vibe: 1, need: 1 },
                 reason: '蓝灯常驻',
             });
+            return;
+        }
+
+        if (config.includeExternalIndexed !== true && isExternalIndexedEntry(normalizedEntry)) {
+            skippedExternalCount++;
             return;
         }
 
@@ -611,6 +656,8 @@ export async function runSemanticWorldbookSearch({
         aliases,
         scanDepth: Number(config.scanDepth) || 2,
         turnMaxChars,
+        stripTags: config.stripTags || '',
+        reasoningDelims: config.reasoningDelims || null,
     });
 
     const requestedMode = resolveEffectiveMode(config);
@@ -713,11 +760,15 @@ export async function runSemanticWorldbookSearch({
                 model: config.rerankModel || 'bge-reranker-v2-m3',
                 headers: config.customHeaders,
             };
+            const rerankQuery = buildRerankQuery(queryBundle, semanticQuery, {
+                intentRewrite,
+                maxChars: rerankQueryMaxChars,
+            });
             const chunks = Number.isFinite(chunkSize) ? stratifiedChunk(eligibleEntries, chunkSize) : [eligibleEntries];
             const chunkResults = await Promise.all(
                 chunks.map(async (slice) => {
                     const docs = slice.map((e) => buildScanCardText(e, { charName, userName, maxChars: scanCardMaxChars }));
-                    const hits = await requestRerankApi(semanticQuery, docs, rerankCfg, {
+                    const hits = await requestRerankApi(rerankQuery, docs, rerankCfg, {
                         signal,
                         timeoutMs,
                         fetchImpl,
@@ -869,7 +920,7 @@ export async function runSemanticWorldbookSearch({
                         `当前对话与语境：\n${semanticQuery}`,
                         '',
                         '规则：评估以下每条世界书是否应该注入本轮 RP：',
-                        '(1) 相关度(0-3档)；(2) 氛围是否契合当前对话、避免日常闲聊误弹黑历史出戏；(3) 主模型下一轮是否确实需要它。',
+                        '(1) 相关度(0-3档)；(2) 氛围是否契合当前对话、避免日常闲聊误弹黑历史出戏；(3) 若条目带有「触发时机」，优先对照触发时机与当前剧情判断是否需要注入。',
                         '',
                     ];
                     const qs = {};
@@ -1061,6 +1112,8 @@ export async function runSemanticWorldbookSearch({
             modeUsed,
             totalEntries: entries.length,
             activeGreenEntries: activeEntries.length,
+            skillMetaCount: activeEntries.filter((e) => Boolean(e.skillMeta)).length,
+            skippedExternalCount,
             excludedCount: excludedIds.size,
             rerankScored: rerankScoreMap.size,
             fallbackNote,

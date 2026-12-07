@@ -85,7 +85,12 @@ function detectEngineKey(cfg) {
     if (mode === 'local') return 'local';
     if (mode === 'rerank') return hasRerank ? 'rerank' : 'local';
     if (mode === 'decision') return hasDecision ? 'decision' : 'local';
-    if (hasRerank && hasDecision) return 'hybrid';
+    if (mode === 'hybrid') {
+        if (hasRerank && hasDecision) return 'hybrid';
+        if (hasDecision) return 'decision';
+        if (hasRerank) return 'rerank';
+        return 'local';
+    }
     if (hasDecision) return 'decision';
     if (hasRerank) return 'rerank';
     return 'local';
@@ -231,6 +236,15 @@ export function mountStatusCapsule(hostEl, controller) {
             : `LoreSense · 本轮未触发新条目 (${fmtSec(snapshot.tookMs)} · ${engineName})`;
 
         const nodes = [];
+        const trace = snapshot.trace || null;
+        if (trace) {
+            const bits = [];
+            if (Number.isFinite(trace.activeGreenEntries)) bits.push(`扫描 ${trace.activeGreenEntries} 条`);
+            if (trace.skillMetaCount > 0) bits.push(`Skill ${trace.skillMetaCount}/${trace.activeGreenEntries}`);
+            if (trace.skippedExternalCount > 0) bits.push(`跳过外部索引 ${trace.skippedExternalCount} 条`);
+            if (bits.length) nodes.push(el('div', { className: 'loresense-hint', text: bits.join(' · ') }));
+            if (trace.fallbackNote) nodes.push(el('div', { className: 'loresense-toast', dataset: { tone: 'error' }, text: trace.fallbackNote }));
+        }
         if (snapshot.intentRewrite?.used) {
             nodes.push(el('div', {
                 className: 'loresense-toast',
@@ -249,12 +263,16 @@ export function mountStatusCapsule(hostEl, controller) {
             }
         }
 
-        const vetoed = dropped.filter((d) => String(d.reason || '').includes('氛围'));
-        if (vetoed.length > 0) {
-            nodes.push(el('div', {
-                className: 'loresense-hint',
-                text: `防出戏已拦截 ${vetoed.length} 条：${vetoed.map((v) => v.title).join('、')}`,
-            }));
+        if (dropped.length > 0) {
+            const vetoCount = dropped.filter((d) => String(d.reason || '').includes('氛围')).length;
+            const summaryText = vetoCount > 0
+                ? `查看未入选/拦截条目 (${dropped.length}，含防出戏 ${vetoCount} 条)`
+                : `查看未入选/拦截条目 (${dropped.length})`;
+            const droppedDetails = el('details', { className: 'loresense-dropped-details' }, [
+                el('summary', { className: 'loresense-hint', text: summaryText }),
+                ...dropped.slice(0, 20).map((d) => renderHitCard(d, { mutedIds: new Set() })),
+            ]);
+            nodes.push(droppedDetails);
         }
 
         drawer.replaceChildren(...nodes);
@@ -358,10 +376,49 @@ export function mountLoreSensePanel(container, controller) {
         handleFiles(e.dataTransfer?.files);
     });
 
+    let skillAbort = null;
+    const buildSkillBtn = el('button', {
+        type: 'button',
+        className: 'loresense-btn loresense-btn-xs',
+        text: '建 Skill',
+        title: '用 LLM 为托管世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目）',
+        onClick: async () => {
+            if (skillAbort) {
+                skillAbort.abort();
+                return;
+            }
+            if (typeof controller.onBuildSkillMeta !== 'function') return;
+            const ctrl = new AbortController();
+            skillAbort = ctrl;
+            buildSkillBtn.textContent = '停止';
+            try {
+                const res = await controller.onBuildSkillMeta({
+                    signal: ctrl.signal,
+                    onProgress: (p) => {
+                        showToast(`正在构建「${p.bookName}」Skill ${p.done}/${p.total}（成功 ${p.built}）`);
+                    },
+                });
+                const covered = res.totalNative + res.totalCached + res.totalBuilt;
+                if (res.aborted) {
+                    showToast(`已停止 Skill 构建：新增 ${res.totalBuilt} 条（覆盖 ${covered}/${res.totalGreen}）`);
+                } else if (res.totalBuilt === 0 && res.totalFailed === 0) {
+                    showToast(`托管世界书均已有 Skill 元数据（覆盖 ${covered}/${res.totalGreen}）`);
+                } else {
+                    showToast(`Skill 构建完成：新增 ${res.totalBuilt} 条${res.totalFailed ? `，失败 ${res.totalFailed} 条` : ''}（覆盖 ${covered}/${res.totalGreen}）`);
+                }
+            } catch (e) {
+                showToast(`Skill 构建失败: ${e.message}`, 'error');
+            } finally {
+                skillAbort = null;
+                buildSkillBtn.textContent = '建 Skill';
+            }
+        },
+    });
+
     const booksCard = el('div', { className: 'loresense-card' }, [
         el('div', { className: 'loresense-section-head' }, [
             el('span', { className: 'loresense-section-title', text: '托管的世界书' }),
-            el('span', { className: 'loresense-hint', text: '蓝灯常驻透传，绿灯全量语义接管' }),
+            buildSkillBtn,
         ]),
         bookListEl,
         dropzone,

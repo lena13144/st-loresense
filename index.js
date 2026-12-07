@@ -11,12 +11,15 @@ import {
     idbDeleteBook,
     idbGetChatRuntimeState,
     idbSaveChatRuntimeState,
+    idbGetSkillCache,
+    idbSaveSkillCache,
     idbAppendRunLog,
     exportAllSnapshotJson,
     importSnapshotJson,
 } from './engine/storage.js';
 import { runSemanticWorldbookSearch, clearSwipeCache } from './engine/retrieval_engine.js';
 import { packWorldbookEntries, formatPromptPayload } from './engine/injector.js';
+import { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/skill_builder.js';
 import { mountLoreSensePanel, mountStatusCapsule } from './ui/panel.js';
 
 const MODULE_NAME = 'st_loresense';
@@ -28,7 +31,7 @@ const DEFAULT_CONFIG = {
     llmIntentRewrite: false,
     maxTotalChars: 16000,
     depth: 3,
-    timeoutMs: 2500,
+    timeoutMs: 8000,
     vibeFloor: 0.25,
     scanDepth: 2,
     rerankBase: '',
@@ -113,7 +116,8 @@ async function loadActiveStWorldbooks() {
             const raw = await worldInfoMod.loadWorldInfo(name);
             if (!raw) continue;
             const parsed = parseWorldbookJson(raw, { bookId: `st:${name}`, bookName: name });
-            out.push({ ...parsed, source: 'st' });
+            const skillCache = await idbGetSkillCache(parsed.bookId).catch(() => ({}));
+            out.push({ ...parsed, entries: mergeCachedSkillMeta(parsed.entries || [], skillCache), source: 'st' });
         } catch (err) {
             console.warn(`[LoreSense] Failed loading ST World Info "${name}":`, err);
         }
@@ -125,7 +129,12 @@ async function loadAllBooks() {
     const cfg = getConfig();
     cachedStBooks = await loadActiveStWorldbooks();
     const stored = await idbListBooks();
-    cachedLocalBooks = stored.map((b) => ({ ...b, source: 'local' }));
+    cachedLocalBooks = await Promise.all(
+        stored.map(async (b) => {
+            const skillCache = await idbGetSkillCache(b.bookId).catch(() => ({}));
+            return { ...b, entries: mergeCachedSkillMeta(b.entries || [], skillCache), source: 'local' };
+        })
+    );
 
     const allBooks = [...cachedStBooks, ...cachedLocalBooks];
     // Auto-enable discovered books only on first initialization (preserve explicit uncheck-all)
@@ -253,6 +262,7 @@ globalThis.loreSenseGenerateInterceptor = async function loreSenseGenerateInterc
             intentRewrite: result.intentRewrite,
             mutedIds: result.nextRuntimeState.mutedIds,
             reason: result.reason,
+            trace: result.trace,
         });
     } catch (err) {
         console.warn('[LoreSense] Interceptor error:', err);
@@ -350,6 +360,63 @@ function createUiController() {
                     mutedIds: st.mutedIds,
                 });
             }
+        },
+        async onBuildSkillMeta({ signal = null, onProgress = null } = {}) {
+            const cfg = getConfig();
+            if (!cfg.llmBase || !cfg.llmModel) {
+                throw new Error('请先在高级设置中配置意图/Skill 拆解 LLM 的 Base URL 与 Model');
+            }
+            const allBooks = await loadAllBooks();
+            const enabledSet = new Set(cfg.enabledBookIds || []);
+            const targets = allBooks.filter((b) => enabledSet.has(b.bookId));
+            if (!targets.length) throw new Error('未勾选任何托管世界书');
+
+            let totalGreen = 0;
+            let totalNative = 0;
+            let totalCached = 0;
+            let totalBuilt = 0;
+            let totalFailed = 0;
+            let aborted = false;
+
+            for (const book of targets) {
+                if (signal?.aborted) {
+                    aborted = true;
+                    break;
+                }
+                const existingCache = await idbGetSkillCache(book.bookId).catch(() => ({}));
+                const res = await generateWorldbookSkillMeta({
+                    entries: book.entries || [],
+                    existingCache,
+                    llmCfg: {
+                        baseUrl: cfg.llmBase,
+                        apiKey: cfg.llmKey,
+                        model: cfg.llmModel,
+                        maxTokens: cfg.maxTokens,
+                        temperature: cfg.temperature,
+                        reasoningEffort: cfg.reasoningEffort,
+                    },
+                    signal,
+                    onBatchSaved: async (nextCache) => {
+                        await idbSaveSkillCache(book.bookId, nextCache).catch(() => {});
+                    },
+                    onProgress: (p) => onProgress?.({ ...p, bookName: book.bookName }),
+                });
+                totalGreen += res.totalGreen;
+                totalNative += res.nativeCount;
+                totalCached += res.cachedCount;
+                totalBuilt += res.built;
+                totalFailed += res.failed;
+                if (res.built > 0) {
+                    await idbSaveSkillCache(book.bookId, res.cache).catch(() => {});
+                }
+                if (res.aborted) {
+                    aborted = true;
+                    break;
+                }
+            }
+            clearSwipeCache();
+            await refreshBooksList();
+            return { totalGreen, totalNative, totalCached, totalBuilt, totalFailed, aborted };
         },
         async onExportSnapshot() {
             const json = await exportAllSnapshotJson();

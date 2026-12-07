@@ -4,14 +4,16 @@
  */
 
 const DB_NAME = 'loresense_db_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_BOOKS = 'books';
 const STORE_RUNTIME = 'runtime_state';
 const STORE_LOGS = 'run_logs';
+const STORE_SKILL_CACHE = 'skill_cache';
 
 const memStore = {
     books: new Map(),
     runtime: new Map(),
+    skillCache: new Map(),
     logs: [],
 };
 
@@ -53,6 +55,9 @@ function openDb() {
                 }
                 if (!db.objectStoreNames.contains(STORE_LOGS)) {
                     db.createObjectStore(STORE_LOGS, { keyPath: 'id', autoIncrement: true });
+                }
+                if (!db.objectStoreNames.contains(STORE_SKILL_CACHE)) {
+                    db.createObjectStore(STORE_SKILL_CACHE, { keyPath: 'bookId' });
                 }
             };
             req.onsuccess = () => resolve(req.result);
@@ -175,6 +180,33 @@ export async function idbSaveChatRuntimeState(chatId, state) {
     const tx = db.transaction(STORE_RUNTIME, 'readwrite');
     await reqToPromise(tx.objectStore(STORE_RUNTIME).put(record));
     return record;
+}
+
+export async function idbGetSkillCache(bookId) {
+    const id = String(bookId || '');
+    if (!id) return {};
+    const db = await openDb();
+    if (!db) {
+        return memStore.skillCache.has(id) ? deepClone(memStore.skillCache.get(id)) : {};
+    }
+    const tx = db.transaction(STORE_SKILL_CACHE, 'readonly');
+    const item = await reqToPromise(tx.objectStore(STORE_SKILL_CACHE).get(id));
+    return item && item.entries && typeof item.entries === 'object' ? item.entries : {};
+}
+
+export async function idbSaveSkillCache(bookId, cacheMap) {
+    const id = String(bookId || '');
+    if (!id) return {};
+    const entries = cacheMap && typeof cacheMap === 'object' ? deepClone(cacheMap) : {};
+    const record = { bookId: id, entries, updatedAt: Date.now() };
+    const db = await openDb();
+    if (!db) {
+        memStore.skillCache.set(id, entries);
+        return deepClone(entries);
+    }
+    const tx = db.transaction(STORE_SKILL_CACHE, 'readwrite');
+    await reqToPromise(tx.objectStore(STORE_SKILL_CACHE).put(record));
+    return entries;
 }
 
 export async function idbAppendRunLog(entry) {

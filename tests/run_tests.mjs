@@ -17,6 +17,7 @@ import {
     buildScanCardText,
 } from '../engine/worldbook_adapter.js';
 import { buildRpQuery, rewriteIntentWithLlm } from '../engine/query_builder.js';
+import { mergeCachedSkillMeta, generateWorldbookSkillMeta } from '../engine/skill_builder.js';
 import {
     computeBm25Scores,
     requestRerankApi,
@@ -615,6 +616,68 @@ test('Test 17: Decision 多 Key 轮询均衡分发与 429 瞬时切换冷却', a
     failoverKeys.length = 0;
     await requestDecisionApi('[E0] y', { r_0: { type: 'score' } }, { decisionKey: 'AIzaKey1,AIzaKey2' }, { fetchImpl: rlFetch });
     assert.deepEqual(failoverKeys, ['AIzaKey2'], '冷却期内的 Key1 应直接跳过，避免重复撞 429');
+});
+
+test('Test 18: ACU_SKILL_META 清洗、增量建 Skill、外部编号跳过与 auto 优先 Decision', async () => {
+    clearSwipeCache();
+    const rawSkillComment = '可露凯装备\n\n<!-- ACU_SKILL_META_START\n{"version":1,"description":"记录可露凯随身战术装具。","triggerWhen":"当剧情涉及可露凯拔枪或战斗时触发。"}\nACU_SKILL_META_END -->';
+    const book = parseWorldbookJson({
+        entries: {
+            '0': { uid: 0, comment: rawSkillComment, key: ['可露凯'], content: '长正文'.repeat(300), constant: false, disable: false },
+            '1': { uid: 1, comment: '艾莫号', key: ['艾莫号'], content: '移动基地车', constant: false, disable: false },
+            '2': { uid: 2, comment: 'TavernDB-ACU-CustomExport-纪要-1', key: ['AM0001'], content: '外部纪要', constant: false, disable: false },
+        },
+    }, { bookId: 'skill_wb', bookName: 'SkillWB' });
+    assert.equal(book.entries[0].title, '可露凯装备');
+    assert.ok(buildScanCardText(book.entries[0]).includes('触发时机:当剧情涉及可露凯拔枪或战斗时触发。'));
+    assert.equal(exportWorldbookJson(book).entries['0'].comment, rawSkillComment);
+
+    let llmCalls = 0;
+    const built = await generateWorldbookSkillMeta({
+        entries: book.entries,
+        existingCache: {},
+        llmCfg: { baseUrl: 'https://mock.llm/v1', apiKey: 'sk-test', model: 'mock-m' },
+        fetchImpl: async () => {
+            llmCalls++;
+            return createJsonResponse({
+                choices: [{ message: { content: JSON.stringify({ items: [{ uid: '1', description: '移动基地车。', triggerWhen: '返回基地整备时触发。' }] }) } }],
+            });
+        },
+    });
+    assert.equal(llmCalls, 1, '应跳过原生 ACU_SKILL_META 与外部 TavernDB 纪要，仅构建缺失项');
+    assert.equal(built.built, 1);
+
+    const merged = mergeCachedSkillMeta(book.entries, built.cache);
+    const res = await runSemanticWorldbookSearch({
+        entries: merged,
+        chatMessages: [{ is_user: true, name: '玩家', mes: '以下是用户的本轮输入：<本轮用户输入>可露凯准备战斗</本轮用户输入>\n<recall># 记忆召回\nAM0001</recall>' }],
+        config: {
+            mode: 'auto',
+            rerankBase: 'https://mock.rerank/v1',
+            rerankKey: 'sk-r',
+            rerankModel: 'BAAI/bge-reranker-v2-m3',
+            decisionBase: 'https://api.subq.ai/v1/systemone',
+            decisionKey: 'sk-d',
+            decisionModel: 'subq-snap-1.2',
+            bypassCache: true,
+        },
+        fetchImpl: async (url) => {
+            assert.ok(String(url).includes('systemone'), 'auto 模式下配置了 Decision 应直接走纯 Decision 而不先调 Rerank');
+            return createJsonResponse({
+                answers: {
+                    r_0: { score: 3 }, v_0: { noul: 0.95 }, n_0: { noul: 0.95 },
+                    r_1: { score: 0 }, v_1: { noul: 0.8 }, n_1: { noul: 0.05 },
+                },
+            });
+        },
+    });
+    assert.equal(res.modeUsed, 'decision');
+    assert.equal(res.trace.activeGreenEntries, 2);
+    assert.equal(res.trace.skippedExternalCount, 1);
+    assert.equal(res.trace.skillMetaCount, 2);
+    assert.equal(res.trace.query.latestUserText, '可露凯准备战斗');
+    assert.equal(res.selected.length, 1);
+    assert.equal(res.selected[0].title, '可露凯装备');
 });
 
 let passed = 0;
