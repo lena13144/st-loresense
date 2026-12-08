@@ -640,6 +640,51 @@ test('Test 18: ACU_SKILL_META 清洗、增量建 Skill、外部编号跳过与 a
     assert.equal(res.selected[0].title, '可露凯装备');
 });
 
+test('Test 19: 任意自定义 Decision 端点遇 400 自动协商 state/input 协议并缓存（零厂商/路径硬编码）', async () => {
+    const entries = [
+        { uid: 1, key: ['可露凯'], comment: '可露凯设定', content: '精英人形，代号416。', selective: true, constant: false },
+    ];
+    const seenSchemas = [];
+    let capturedHeaders = null;
+    const mockRelay = async (url, init = {}) => {
+        assert.equal(String(url), 'https://arbitrary-relay.example.com/custom-decisions');
+        capturedHeaders = init.headers;
+        const body = JSON.parse(String(init.body || '{}'));
+        if (body.input !== undefined) {
+            seenSchemas.push('input');
+            return { ok: false, status: 400, text: async () => '{"error":"state is required"}' };
+        }
+        seenSchemas.push('state');
+        assert.equal(typeof body.state, 'string');
+        return createJsonResponse({
+            answers: { r_0: { score: 3 }, v_0: { noul: 0.9 }, n_0: { noul: 0.9 } },
+        });
+    };
+    const cfg = {
+        mode: 'decision',
+        decisionBase: 'https://arbitrary-relay.example.com/custom-decisions',
+        decisionKey: 'sk-custom-relay',
+        decisionModel: 'my-decision-model',
+        bypassCache: true,
+    };
+    const res1 = await runSemanticWorldbookSearch({
+        entries,
+        chatMessages: [{ role: 'user', name: '指挥官', content: '可露凯在吗' }],
+        config: cfg,
+        fetchImpl: mockRelay,
+    });
+    const res2 = await runSemanticWorldbookSearch({
+        entries,
+        chatMessages: [{ role: 'user', name: '指挥官', content: '可露凯准备战斗' }],
+        config: cfg,
+        fetchImpl: mockRelay,
+    });
+    assert.equal(capturedHeaders?.Authorization, 'Bearer sk-custom-relay');
+    assert.deepEqual(seenSchemas, ['input', 'state', 'state']);
+    assert.equal(res1.selected.length, 1);
+    assert.equal(res2.selected.length, 1);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
