@@ -190,9 +190,7 @@
                 depth: 3,
                 timeoutMs: 8000,
                 vibeFloor: 0.25,
-                rerankBase: 'https://demo-mock/v1',
-                rerankKey: 'demo',
-                rerankModel: 'bge-reranker-v2-m3',
+                decisionThreshold: 0.30,
                 decisionKey: 'demo',
                 decisionModel: 'gemini-decision-1',
                 enabledBookIds: ['demo'],
@@ -202,22 +200,9 @@
             lastResult: null,
         };
 
-        // Deterministic mock fetch simulating realistic Rerank + Decision behavior on the 12-entry demo book
-        async function demoMockFetch(url, init) {
+        // Deterministic mock fetch simulating realistic full-catalog Decision behavior on the 12-entry demo book
+        async function demoMockFetch(_url, init) {
             const body = JSON.parse(init.body);
-            if (String(url).includes('/rerank')) {
-                const q = String(body.query || '');
-                const results = body.documents.map((doc, idx) => {
-                    let score = 0.08;
-                    if (q.includes('左手腕') && doc.includes('缚魂银契')) score = 0.94;
-                    if (q.includes('褪色灰布') && doc.includes('霜鸣刃')) score = 0.92;
-                    if (q.includes('温暖') && doc.includes('孤儿院纵火案')) score = 0.79;
-                    if (q.includes('咖啡') && doc.includes('白昼社交')) score = 0.91;
-                    if (q.includes('赤铜怀表') && (doc.includes('赤铜怀表') || doc.includes('渡鸦邮局'))) score = 0.88;
-                    return { index: idx, relevance_score: score };
-                });
-                return { ok: true, status: 200, async json() { return { results }; } };
-            }
             const input = String(body.input || body.state || '');
             const answers = {};
             for (const line of input.split('\n')) {

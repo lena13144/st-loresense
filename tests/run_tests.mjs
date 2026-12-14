@@ -20,7 +20,6 @@ import { buildRpQuery } from '../engine/query_builder.js';
 import { mergeCachedSkillMeta, generateWorldbookSkillMeta } from '../engine/skill_builder.js';
 import {
     computeBm25Scores,
-    requestRerankApi,
     requestDecisionApi,
     runSemanticWorldbookSearch,
     clearSwipeCache,
@@ -159,65 +158,57 @@ test('Test 5: 纯本地模式 (local) 零 API 检索与 buildLinkGraph 2-hop 扩
     assert.ok(ids.includes('demo:8'), '2-hop 命中灰烬档案馆');
 });
 
-test('Test 6: 全量分块并发 Rerank 模式——无关键词隐喻也能精准命中', async () => {
+test('Test 6: 全量 Decision 模式——无关键词隐喻精准命中且保守 need 不会卡死相关条目', async () => {
     const parsed = parseWorldbookJson(DEMO_RAW, { bookId: 'demo' });
     const playerMsg = '她下意识攥紧发凉的左手腕，皮肤下仿佛有一圈无形铁丝越收越紧，痛得她几乎喘不过气。';
 
     const curseEntry = parsed.entries.find((e) => e.id === 'demo:2');
     assert.equal(matchEntryLexical(curseEntry, playerMsg).matched, false, '原生关键词必须为 0 命中');
 
-    let calls = 0;
     const mockFetch = async (_url, init) => {
-        calls++;
         const body = JSON.parse(init.body);
-        return createJsonResponse({
-            results: body.documents.map((doc, idx) => ({
-                index: idx,
-                relevance_score: doc.includes('缚魂银契') ? 0.94 : 0.09,
-            })),
-        });
+        const answers = {};
+        const lines = String(body.input || body.state || '').split('\n');
+        for (const line of lines) {
+            const m = /^\[E(\d+)\]\s*(.*)$/.exec(line);
+            if (!m) continue;
+            const i = m[1];
+            const txt = m[2];
+            if (txt.includes('(id=demo:2)')) {
+                // Relevant (tier 2) with conservative need=0.18 and neutral vibe=0.70 must NOT be choked!
+                answers[`r_${i}`] = { score: 2.0 };
+                answers[`v_${i}`] = { noul: 0.70 };
+                answers[`n_${i}`] = { noul: 0.18 };
+            } else {
+                answers[`r_${i}`] = { score: 0.2 };
+                answers[`v_${i}`] = { noul: 0.80 };
+                answers[`n_${i}`] = { noul: 0.05 };
+            }
+        }
+        return createJsonResponse({ answers });
     };
 
-    const direct = await requestRerankApi(playerMsg, ['无关', curseEntry.content], {
-        baseUrl: 'https://mock.local/v1',
-        apiKey: 'k',
-        model: 'bge-reranker-v2-m3',
-    }, { fetchImpl: mockFetch });
-    assert.equal(direct.length, 2);
-
-    calls = 0;
     clearSwipeCache();
     const res = await runSemanticWorldbookSearch({
         entries: parsed.entries,
         chatMessages: [{ is_user: true, name: '林雾', mes: playerMsg }],
         config: {
-            mode: 'rerank',
-            rerankBase: 'https://mock.local/v1',
-            rerankKey: 'k',
-            rerankModel: 'bge-reranker-v2-m3',
-            rerankChunkSize: 4,
-            rerankThreshold: 0.45,
+            mode: 'decision',
+            decisionKey: 'AIzaTest',
+            decisionModel: 'gemini-decision-1',
         },
         fetchImpl: mockFetch,
     });
 
-    assert.ok(calls >= 3, `11 条绿灯按 chunkSize=4 应分 3 块并发全扫，实际 ${calls}`);
-    assert.ok(res.selected.some((s) => s.id === 'demo:2'), '无关键词隐喻必须命中缚魂银契');
+    assert.equal(res.modeUsed, 'decision');
+    assert.ok(res.selected.some((s) => s.id === 'demo:2'), '无关键词隐喻即使 need 保守也必须命中缚魂银契');
+    assert.equal(res.selected.length, 1, '无关条目仍应被拦住');
 });
 
-test('Test 7: Hybrid 模式——日常闲聊下黑历史因 vibe < 0.25 被防出戏硬拦截', async () => {
+test('Test 7: Decision 防出戏硬拦截 + 关键词显式命中保底放行 + 连续分数归一化', async () => {
     const parsed = parseWorldbookJson(DEMO_RAW, { bookId: 'demo' });
-    const mockFetch = async (url, init) => {
+    const mockFetch = async (_url, init) => {
         const body = JSON.parse(init.body);
-        if (String(url).includes('/rerank')) {
-            return createJsonResponse({
-                results: body.documents.map((doc, idx) => ({
-                    index: idx,
-                    relevance_score: (doc.includes('白昼社交') || doc.includes('孤儿院纵火案')) ? 0.84 : 0.08,
-                })),
-            });
-        }
-        // Native Decision response format
         const answers = {};
         const lines = String(body.input || body.state || '').split('\n');
         for (const line of lines) {
@@ -233,6 +224,11 @@ test('Test 7: Hybrid 模式——日常闲聊下黑历史因 vibe < 0.25 被防�
                 answers[`r_${i}`] = { score: 2.8 };
                 answers[`v_${i}`] = { noul: 0.94 };
                 answers[`n_${i}`] = { noul: 0.90 };
+            } else if (txt.includes('霜鸣刃')) {
+                // Explicit keyword hit with conservative Decision score should still pass when vibe is fine
+                answers[`r_${i}`] = { score: 1.0 };
+                answers[`v_${i}`] = { noul: 0.80 };
+                answers[`n_${i}`] = { noul: 0.10 };
             } else {
                 answers[`r_${i}`] = { score: 0.1 };
                 answers[`v_${i}`] = { noul: 0.5 };
@@ -251,12 +247,9 @@ test('Test 7: Hybrid 模式——日常闲聊下黑历史因 vibe < 0.25 被防�
     clearSwipeCache();
     const res = await runSemanticWorldbookSearch({
         entries: parsed.entries,
-        chatMessages: [{ is_user: true, name: '林雾', mes: '今天上午阳光真温暖，去街角买杯少冰咖啡配肉桂卷吧！' }],
+        chatMessages: [{ is_user: true, name: '林雾', mes: '今天上午阳光真温暖，擦完霜鸣刃去街角买杯少冰咖啡配肉桂卷吧！' }],
         config: {
-            mode: 'hybrid',
-            rerankBase: 'https://mock.local/v1',
-            rerankKey: 'rk',
-            rerankModel: 'bge-reranker-v2-m3',
+            mode: 'auto',
             decisionKey: 'AIzaTest',
             vibeFloor: 0.25,
         },
@@ -265,6 +258,9 @@ test('Test 7: Hybrid 模式——日常闲聊下黑历史因 vibe < 0.25 被防�
 
     const selectedIds = res.selected.map((s) => s.id);
     assert.ok(selectedIds.includes('demo:4'), '高 vibe 日常状态应注入');
+    assert.ok(selectedIds.includes('demo:1'), '关键词明确命中且 vibe 正常时应保底放行');
+    const sword = res.selected.find((s) => s.id === 'demo:1');
+    assert.ok(sword && sword.scores.rel < 0.4, 'score=1.0 应连续归一化为 1/3 (~0.333)，不得跳变为 1.0');
     assert.ok(!selectedIds.includes('demo:9'), 'vibe=0.11 的沉重黑历史必须被防出戏硬拦截');
     assert.ok(res.dropped.some((d) => d.id === 'demo:9' && d.reason.includes('氛围')));
 });
@@ -343,10 +339,10 @@ test('Test 11: 超时熔断优雅退化至本地 + Swipe 0ms 缓存命中', asyn
         entries: parsed.entries,
         chatMessages: [{ is_user: true, name: '林雾', mes: '拔出霜鸣刃！' }],
         config: {
-            mode: 'rerank',
-            rerankBase: 'https://slow.local/v1',
-            rerankKey: 'k',
-            rerankModel: 'bge-reranker-v2-m3',
+            mode: 'decision',
+            decisionBase: 'https://slow.local/v1/systemone',
+            decisionKey: 'k',
+            decisionModel: 'subq-snap-1.3',
             timeoutMs: 220,
         },
         fetchImpl: slowFetch,
@@ -360,10 +356,10 @@ test('Test 11: 超时熔断优雅退化至本地 + Swipe 0ms 缓存命中', asyn
         entries: parsed.entries,
         chatMessages: [{ is_user: true, name: '林雾', mes: '拔出霜鸣刃！' }],
         config: {
-            mode: 'rerank',
-            rerankBase: 'https://slow.local/v1',
-            rerankKey: 'k',
-            rerankModel: 'bge-reranker-v2-m3',
+            mode: 'decision',
+            decisionBase: 'https://slow.local/v1/systemone',
+            decisionKey: 'k',
+            decisionModel: 'subq-snap-1.3',
             timeoutMs: 220,
         },
         fetchImpl: async () => { throw new Error('Swipe cache hit should not call fetch'); },
@@ -613,9 +609,6 @@ test('Test 18: ACU_SKILL_META 清洗、增量建 Skill、外部编号跳过与 a
         chatMessages: [{ is_user: true, name: '玩家', mes: '以下是用户的本轮输入：<本轮用户输入>可露凯准备战斗</本轮用户输入>\n<recall># 记忆召回\nAM0001</recall>' }],
         config: {
             mode: 'auto',
-            rerankBase: 'https://mock.rerank/v1',
-            rerankKey: 'sk-r',
-            rerankModel: 'BAAI/bge-reranker-v2-m3',
             decisionBase: 'https://api.subq.ai/v1/systemone',
             decisionKey: 'sk-d',
             decisionModel: 'subq-snap-1.2',

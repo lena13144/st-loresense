@@ -5,8 +5,6 @@
 
 const DRIVE_MODES = [
     { value: 'auto', label: '自动' },
-    { value: 'hybrid', label: 'Hybrid' },
-    { value: 'rerank', label: 'Rerank' },
     { value: 'decision', label: 'Decision' },
     { value: 'local', label: '纯本地' },
 ];
@@ -20,14 +18,11 @@ const CHAR_CAP_TIERS = [
 const ENGINE_LABELS = {
     paused: '已暂停',
     local: '纯本地',
-    rerank: 'Rerank',
     decision: 'Decision',
-    hybrid: 'Hybrid',
 };
 
 const SOURCE_BADGE_MAP = {
     semantic: { label: '语义', kind: 'semantic' },
-    rerank: { label: '语义', kind: 'semantic' },
     decision: { label: '语义', kind: 'semantic' },
     keyword: { label: '关键词', kind: 'keyword' },
     bm25: { label: '关键词', kind: 'keyword' },
@@ -80,19 +75,9 @@ function fmtSec(ms) {
 function detectEngineKey(cfg) {
     if (!cfg?.enabled) return 'paused';
     const mode = String(cfg.mode || 'auto').toLowerCase();
-    const hasRerank = Boolean((cfg.rerankBase || cfg.rerankApiUrl) && (cfg.rerankModel || cfg.rerankKey));
     const hasDecision = Boolean(cfg.decisionKeys || cfg.decisionKey || cfg.decisionBase);
     if (mode === 'local') return 'local';
-    if (mode === 'rerank') return hasRerank ? 'rerank' : 'local';
-    if (mode === 'decision') return hasDecision ? 'decision' : 'local';
-    if (mode === 'hybrid') {
-        if (hasRerank && hasDecision) return 'hybrid';
-        if (hasDecision) return 'decision';
-        if (hasRerank) return 'rerank';
-        return 'local';
-    }
     if (hasDecision) return 'decision';
-    if (hasRerank) return 'rerank';
     return 'local';
 }
 
@@ -434,7 +419,7 @@ export function mountLoreSensePanel(container, controller) {
     const modeCard = el('div', { className: 'loresense-card' }, [
         el('div', { className: 'loresense-section-head' }, [
             el('span', { className: 'loresense-section-title', text: '驱动模式' }),
-            el('span', { className: 'loresense-hint', text: '自动优先全量 Decision；超大书库可选 Hybrid' }),
+            el('span', { className: 'loresense-hint', text: '自动优先全量 Decision；未配置 API 时退化纯本地' }),
         ]),
         segmented,
     ]);
@@ -525,10 +510,6 @@ export function mountLoreSensePanel(container, controller) {
         return { wrap: el('div', { className: 'loresense-field' }, [el('label', { text: labelText }), input]), input };
     };
 
-    const fRerankBase = makeField('Rerank Base URL', 'text', 'https://api.siliconflow.cn/v1', 'rerankBase');
-    const fRerankKey = makeField('Rerank API Key', 'password', 'sk-...', 'rerankKey');
-    const fRerankModel = makeField('Rerank Model', 'text', 'BAAI/bge-reranker-v2-m3', 'rerankModel');
-
     const fDecBase = makeField('Decision Base URL', 'text', '留空默认 Gemini / 填 SystemOne 地址', 'decisionBase');
     const fDecKeyInput = el('textarea', {
         rows: 2,
@@ -540,7 +521,7 @@ export function mountLoreSensePanel(container, controller) {
         wrap: el('div', { className: 'loresense-field' }, [el('label', { text: 'Decision API Key(s)' }), fDecKeyInput]),
         input: fDecKeyInput,
     };
-    const fDecModel = makeField('Decision Model', 'text', 'gemini-decision-1 或 subq-snap-1.2', 'decisionModel');
+    const fDecModel = makeField('Decision Model', 'text', 'gemini-decision-1 或 subq-snap-1.3', 'decisionModel');
 
     const fLlmBase = makeField('旁路 LLM Base URL', 'text', 'https://api.openai.com/v1', 'llmBase');
     const fLlmKey = makeField('旁路 LLM API Key', 'password', 'sk-...', 'llmKey');
@@ -573,10 +554,13 @@ export function mountLoreSensePanel(container, controller) {
     };
     let lastConfig = {};
     const fScanCardMax = makeLimitField('扫描摘要字数上限（默认 2000，0=不限）', '2000', 'scanCardMaxChars');
-    const fHybridCap = makeLimitField('Hybrid 送 Decision 上限（默认 40，0=不限）', '40', 'hybridDecisionCap');
 
     const fDepth = makeField('注入深度 @D（保 Prompt Cache）', 'number', '3', 'depth', true);
     const fTimeout = makeField('超时熔断 (ms)', 'number', '8000', 'timeoutMs', true);
+    const fDecisionThreshold = makeField('触发阈值 (越低越宽松)', 'number', '0.30', 'decisionThreshold', true);
+    fDecisionThreshold.input.step = '0.05';
+    fDecisionThreshold.input.min = '0';
+    fDecisionThreshold.input.max = '1';
     const fVibe = makeField('防出戏阈值 (vibe)', 'number', '0.25', 'vibeFloor', true);
     fVibe.input.step = '0.05';
     fVibe.input.min = '0';
@@ -602,11 +586,6 @@ export function mountLoreSensePanel(container, controller) {
         ]),
         el('div', { className: 'loresense-details-body' }, [
             el('div', { className: 'loresense-field-group' }, [
-                el('div', { className: 'loresense-field-group-title', text: 'Rerank 语义宽扫 API' }),
-                fRerankBase.wrap,
-                el('div', { className: 'loresense-grid-2' }, [fRerankKey.wrap, fRerankModel.wrap]),
-            ]),
-            el('div', { className: 'loresense-field-group' }, [
                 el('div', { className: 'loresense-field-group-title', text: 'Decision 多维门控 API' }),
                 fDecBase.wrap,
                 el('div', { className: 'loresense-grid-2' }, [fDecKey.wrap, fDecModel.wrap]),
@@ -618,9 +597,9 @@ export function mountLoreSensePanel(container, controller) {
                 el('div', { className: 'loresense-grid-3' }, [fMaxTokens.wrap, fTemperature.wrap, fReasoning.wrap]),
             ]),
             el('div', { className: 'loresense-field-group' }, [
-                el('div', { className: 'loresense-field-group-title', text: '注入与工程护栏（填 0 表示不限制，原样透传）' }),
-                el('div', { className: 'loresense-grid-3' }, [fDepth.wrap, fTimeout.wrap, fVibe.wrap]),
-                el('div', { className: 'loresense-grid-2' }, [fScanCardMax.wrap, fHybridCap.wrap]),
+                el('div', { className: 'loresense-field-group-title', text: '注入与门控阈值（字数填 0 表示不限制，原样透传）' }),
+                el('div', { className: 'loresense-grid-2' }, [fDecisionThreshold.wrap, fVibe.wrap]),
+                el('div', { className: 'loresense-grid-3' }, [fDepth.wrap, fTimeout.wrap, fScanCardMax.wrap]),
                 el('div', { className: 'loresense-hint', text: '默认 Depth 3 注入在对话尾部附近，避免污染 System Prompt 头部导致主模型 Prompt Cache 失效。' }),
             ]),
             el('div', { className: 'loresense-btn-row' }, [
@@ -670,9 +649,6 @@ export function mountLoreSensePanel(container, controller) {
             btn.setAttribute('aria-pressed', String(v === capVal));
         }
 
-        fRerankBase.input.value = cfg.rerankBase || '';
-        fRerankKey.input.value = cfg.rerankKey || '';
-        fRerankModel.input.value = cfg.rerankModel || '';
         fDecBase.input.value = cfg.decisionBase || '';
         fDecKey.input.value = cfg.decisionKey || '';
         fDecModel.input.value = cfg.decisionModel || '';
@@ -684,9 +660,9 @@ export function mountLoreSensePanel(container, controller) {
         fReasoning.input.value = cfg.reasoningEffort ?? '';
         const lim = cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {};
         fScanCardMax.input.value = lim.scanCardMaxChars ?? '';
-        fHybridCap.input.value = lim.hybridDecisionCap ?? '';
         fDepth.input.value = String(cfg.depth ?? 3);
         fTimeout.input.value = String(cfg.timeoutMs ?? 8000);
+        fDecisionThreshold.input.value = String(cfg.decisionThreshold ?? 0.30);
         fVibe.input.value = String(cfg.vibeFloor ?? 0.25);
 
         // Render worldbook chips
