@@ -45,7 +45,7 @@ export function sanitizeSurrogates(input) {
     return out;
 }
 
-function fnv1a64Hex(text) {
+export function fnv1a64Hex(text) {
     let h1 = 0x811c9dc5;
     let h2 = 0x01000193;
     for (let i = 0; i < text.length; i++) {
@@ -237,7 +237,8 @@ export function buildRpQuery(
         .map((t) => sanitizeSurrogates(resolveReadOnlyMacros(String(t || ''), ctx)).trim())
         .filter(Boolean);
 
-    const qLexParts = lexMessages.map((m) => `${m.speaker}: ${m.text}`);
+    // Scan message bodies only (matching SillyTavern behavior) so speaker names don't falsely trigger keys every turn.
+    const qLexParts = lexMessages.map((m) => m.text);
     if (resolvedSceneNote) qLexParts.push(resolvedSceneNote);
     const qLex = qLexParts.join('\n').trim();
 
@@ -269,6 +270,7 @@ export function buildRpQuery(
         u: ctx.userName,
         s: resolvedSceneNote,
         st: cleanStickyTitles,
+        d: safeDepth,
         m: semMessages.map((m) => [m.isUser ? 1 : 0, m.speaker, m.text]),
     });
     const cacheKey = `lsq_${fnv1a64Hex(cachePayload)}`;
@@ -278,6 +280,7 @@ export function buildRpQuery(
         qSem,
         latestUserText,
         isShortOrDeictic,
+        semWindowSize: semMessages.length,
         mentionedEntities,
         cacheKey,
     };

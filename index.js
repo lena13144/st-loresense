@@ -28,12 +28,16 @@ const PROMPT_TAG = 'loresense_worldbook';
 const DEFAULT_CONFIG = {
     enabled: true,
     mode: 'auto',
-    maxTotalChars: 16000,
+    maxTotalChars: 0,
     depth: 3,
-    timeoutMs: 8000,
+    timeoutMs: 0,
     vibeFloor: 0.25,
-    decisionThreshold: 0.30,
-    scanDepth: 4,
+    decisionV2: true,
+    singleQuestion: 'graded',
+    decisionThreshold: 0.55,
+    crossfire: true,
+    compactSkill: true,
+    scanDepth: 2,
     decisionBase: '',
     decisionKey: '',
     decisionModel: 'gemini-decision-1',
@@ -114,7 +118,7 @@ async function loadActiveStWorldbooks() {
             if (!raw) continue;
             const parsed = parseWorldbookJson(raw, { bookId: `st:${name}`, bookName: name });
             const skillCache = await idbGetSkillCache(parsed.bookId).catch(() => ({}));
-            out.push({ ...parsed, entries: mergeCachedSkillMeta(parsed.entries || [], skillCache), source: 'st' });
+            out.push({ ...parsed, entries: mergeCachedSkillMeta(parsed.entries || [], skillCache, { skillV2: true }), source: 'st' });
         } catch (err) {
             console.warn(`[LoreSense] Failed loading ST World Info "${name}":`, err);
         }
@@ -129,7 +133,7 @@ async function loadAllBooks() {
     cachedLocalBooks = await Promise.all(
         stored.map(async (b) => {
             const skillCache = await idbGetSkillCache(b.bookId).catch(() => ({}));
-            return { ...b, entries: mergeCachedSkillMeta(b.entries || [], skillCache), source: 'local' };
+            return { ...b, entries: mergeCachedSkillMeta(b.entries || [], skillCache, { skillV2: true }), source: 'local' };
         })
     );
 
@@ -383,6 +387,7 @@ function createUiController() {
                 const res = await generateWorldbookSkillMeta({
                     entries: book.entries || [],
                     existingCache,
+                    skillV2: true,
                     llmCfg: {
                         baseUrl: cfg.llmBase,
                         apiKey: cfg.llmKey,

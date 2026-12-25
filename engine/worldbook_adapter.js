@@ -241,6 +241,8 @@ const EXTERNAL_MANAGED_COMMENT_RE = /^(?:TavernDB-|ACU-CustomExport)/i;
  */
 export function isExternalIndexedEntry(entry) {
     if (!entry || typeof entry !== 'object') return false;
+    // Entries LoreCodex mirrored into a native lorebook are triggered by SillyTavern; never feed them back to retrieval.
+    if (entry.extensions?.lorecodex || entry.stPassthrough?.extensions?.lorecodex) return true;
     const rawTitle = String(entry.title || entry.comment || '').trim();
     if (rawTitle && EXTERNAL_MANAGED_COMMENT_RE.test(rawTitle)) return true;
     const keys = normalizeKeyList(entry.keys ?? entry.key);
@@ -634,23 +636,12 @@ export function matchEntryLexical(entry, scanText, options = {}) {
     return { matched, excluded, matchedKeys };
 }
 
-/**
- * Build directed link graph for 2-hop semantic/recursive diffusion.
- * Scans content of entries without `preventRecursion`, matching titles and keys
- * of other entries without `excludeRecursion`.
- */
-export function buildLinkGraph(entries = []) {
-    const graph = new Map();
-    if (!Array.isArray(entries) || entries.length === 0) return graph;
+const linkId = (entry, idx) => String(entry?.id ?? entry?.uid ?? idx);
 
-    const getId = (e, idx) => String(e?.id ?? e?.uid ?? idx);
-
-    entries.forEach((entry, idx) => {
-        if (entry) graph.set(getId(entry, idx), []);
-    });
-
+// Prepare targets once per turn. Only entries reached by diffusion need outgoing edges.
+export function createLinkLookup(entries, cache = null) {
     const targets = entries
-        .map((entry, idx) => ({ entry, id: getId(entry, idx) }))
+        .map((entry, idx) => ({ entry, id: linkId(entry, idx) }))
         .filter(({ entry }) => entry && !entry.disabled && !entry.disable && !entry.excludeRecursion)
         .map(({ entry, id }) => {
             const terms = [];
@@ -658,7 +649,7 @@ export function buildLinkGraph(entries = []) {
             const title = String(entry.title || entry.comment || '').trim();
             if (title.length >= 2) {
                 seen.add(title.toLowerCase());
-                terms.push({ term: title, weight: 1.0 });
+                terms.push({ term: title, lower: title.toLowerCase(), weight: 1.0 });
             }
             const keys = normalizeKeyList(entry.keys ?? entry.key);
             for (const k of keys) {
@@ -666,25 +657,36 @@ export function buildLinkGraph(entries = []) {
                 const lower = k.toLowerCase();
                 if (seen.has(lower)) continue;
                 seen.add(lower);
-                terms.push({ term: k, weight: 0.85 });
+                terms.push({ term: k, lower, weight: 0.85 });
             }
             return { id, terms };
         })
         .filter((t) => t.terms.length > 0);
 
-    entries.forEach((src, idx) => {
-        if (!src || src.disabled || src.disable || src.preventRecursion) return;
-        const srcId = getId(src, idx);
-        const contentLower = String(src.content || '').toLowerCase();
-        if (!contentLower) return;
+    // Only cache source-to-target matches. Eligibility and target order can change every turn.
+    if (cache) {
+        const signature = JSON.stringify(targets);
+        if (cache.signature !== signature) {
+            cache.signature = signature;
+            cache.rows = new Map();
+        }
+    }
+    const rows = cache?.rows;
+    return (src, srcId) => {
+        if (!src || src.disabled || src.disable || src.preventRecursion) return [];
+        const content = String(src.content || '');
+        const hit = rows?.get(srcId);
+        if (hit?.content === content) return hit.edges;
+        const contentLower = content.toLowerCase();
+        if (!contentLower) return [];
 
         const edges = [];
         for (const target of targets) {
             if (target.id === srcId) continue;
             let bestTerm = '';
             let bestWeight = 0;
-            for (const { term, weight } of target.terms) {
-                if (contentLower.includes(term.toLowerCase())) {
+            for (const { term, lower, weight } of target.terms) {
+                if (contentLower.includes(lower)) {
                     const score = weight * (term.length >= 4 ? 1.1 : 1.0);
                     if (score > bestWeight) {
                         bestWeight = score;
@@ -697,9 +699,23 @@ export function buildLinkGraph(entries = []) {
             }
         }
         edges.sort((a, b) => b.weight - a.weight);
-        graph.set(srcId, edges);
-    });
+        if (rows && content.length <= 65536 && edges.length <= 256) {
+            if (!rows.has(srcId) && rows.size >= 256) rows.delete(rows.keys().next().value);
+            rows.set(srcId, { content, edges });
+        }
+        return edges;
+    };
+}
 
+export function buildLinkGraph(entries = []) {
+    const graph = new Map();
+    if (!Array.isArray(entries) || !entries.length) return graph;
+    const lookup = createLinkLookup(entries);
+    entries.forEach((entry, idx) => {
+        if (!entry) return;
+        const id = linkId(entry, idx);
+        graph.set(id, lookup(entry, id));
+    });
     return graph;
 }
 
@@ -710,7 +726,7 @@ export function buildLinkGraph(entries = []) {
  * instead of truncating long entry bodies.
  * Never alters or truncates the original entry content used for final injection.
  */
-export function buildScanCardText(entry, { charName = '', userName = '', maxChars = 2000 } = {}) {
+export function buildScanCardText(entry, { charName = '', userName = '', maxChars = 2000, compactSkill = false } = {}) {
     if (!entry) return '';
     const macroOpts = { charName, userName };
     const rawTitle = String(entry.title || entry.comment || '');
@@ -726,8 +742,22 @@ export function buildScanCardText(entry, { charName = '', userName = '', maxChar
     if (skill && (skill.description || skill.triggerWhen)) {
         const desc = resolveReadOnlyMacros(skill.description || '', macroOpts).replace(/\s+/g, ' ').trim();
         const trig = resolveReadOnlyMacros(skill.triggerWhen || '', macroOpts).replace(/\s+/g, ' ').trim();
-        if (desc) parts.push(`摘要:${desc}`);
-        if (trig) parts.push(`触发时机:${trig}`);
+        if (compactSkill) {
+            if (desc) parts.push(`摘要:${desc}`);
+            else if (trig) parts.push(`触发时机:${trig}`);
+            if (skill.entities?.length) {
+                parts.push(`实体:${resolveReadOnlyMacros(skill.entities.join('、'), macroOpts)}`);
+            }
+        } else {
+            if (desc) parts.push(`摘要:${desc}`);
+            if (trig) parts.push(`触发时机:${trig}`);
+            if (skill.version === 2) {
+                if (skill.knowledgeType) parts.push(`类型:${skill.knowledgeType}`);
+                for (const [field, label] of [['entities', '实体'], ['implicitTriggers', '隐含线索'], ['excludeWhen', '反例']]) {
+                    if (skill[field]?.length) parts.push(`${label}:${resolveReadOnlyMacros(skill[field].join('、'), macroOpts)}`);
+                }
+            }
+        }
     } else {
         const body = resolveReadOnlyMacros(String(entry.content || ''), macroOpts)
             .replace(/\s+/g, ' ')

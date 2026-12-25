@@ -351,16 +351,36 @@ test('Test 11: 超时熔断优雅退化至本地 + Swipe 0ms 缓存命中', asyn
     assert.equal(res1.modeUsed, 'local', '超时后必须优雅降级到本地模式');
     assert.ok(res1.selected.some((s) => s.id === 'demo:1'), '降级后仍应靠本地关键词命中霜鸣刃');
 
-    // Swipe cache hit on identical turn
-    const res2 = await runSemanticWorldbookSearch({
-        entries: parsed.entries,
+    // Successful call populates Swipe cache; degraded timeout must NOT poison cache
+    const okFetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ answers: { r_0: { score: 3 }, v_0: { noul: 0.9 }, n_0: { noul: 0.9 } } }),
+    });
+    const resOk = await runSemanticWorldbookSearch({
+        entries: parsed.entries.slice(0, 2),
         chatMessages: [{ is_user: true, name: '林雾', mes: '拔出霜鸣刃！' }],
         config: {
             mode: 'decision',
-            decisionBase: 'https://slow.local/v1/systemone',
+            decisionBase: 'https://ok.local/v1/systemone',
             decisionKey: 'k',
             decisionModel: 'subq-snap-1.3',
-            timeoutMs: 220,
+            timeoutMs: 0,
+        },
+        fetchImpl: okFetch,
+    });
+    assert.equal(resOk.modeUsed, 'decision');
+
+    // Swipe cache hit on identical turn
+    const res2 = await runSemanticWorldbookSearch({
+        entries: parsed.entries.slice(0, 2),
+        chatMessages: [{ is_user: true, name: '林雾', mes: '拔出霜鸣刃！' }],
+        config: {
+            mode: 'decision',
+            decisionBase: 'https://ok.local/v1/systemone',
+            decisionKey: 'k',
+            decisionModel: 'subq-snap-1.3',
+            timeoutMs: 0,
         },
         fetchImpl: async () => { throw new Error('Swipe cache hit should not call fetch'); },
     });
@@ -676,6 +696,193 @@ test('Test 19: 任意自定义 Decision 端点遇 400 自动协商 state/input �
     assert.deepEqual(seenSchemas, ['input', 'state', 'state']);
     assert.equal(res1.selected.length, 1);
     assert.equal(res2.selected.length, 1);
+});
+
+test('Test 20: SillyTavern 浏览器环境直连 CORS 失败自动回退 /proxy/ 并缓存，未开启代理时给出明确提示', async () => {
+    const entries = [
+        { uid: 1, key: ['可露凯'], comment: '可露凯设定', content: '精英人形，代号416。', selective: true, constant: false },
+    ];
+    const origWindow = globalThis.window;
+    const origLocation = globalThis.location;
+    const origST = globalThis.SillyTavern;
+    globalThis.window = globalThis;
+    globalThis.location = { protocol: 'http:', origin: 'http://127.0.0.1:8000' };
+    globalThis.SillyTavern = {
+        getContext: () => ({ getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf-abc' }) }),
+    };
+    try {
+        const calls = [];
+        const mockProxyFetch = async (url, init = {}) => {
+            calls.push({ url: String(url), headers: init.headers || {} });
+            if (String(url).startsWith('https://cors-drex.example.com')) {
+                throw new TypeError('Failed to fetch');
+            }
+            assert.equal(String(url), `/proxy/${encodeURIComponent('https://cors-drex.example.com/v1/decisions')}`);
+            assert.equal(init.headers?.['X-CSRF-Token'], 'csrf-abc');
+            assert.equal(init.headers?.Authorization, 'Bearer sk-drex');
+            return createJsonResponse({
+                answers: { r_0: { score: 3 }, v_0: { noul: 0.9 }, n_0: { noul: 0.9 } },
+            });
+        };
+        const cfg = {
+            mode: 'decision',
+            decisionBase: 'https://cors-drex.example.com/v1/decisions',
+            decisionKey: 'sk-drex',
+            decisionModel: 'drex-max-v1.2',
+            bypassCache: true,
+        };
+        const res1 = await runSemanticWorldbookSearch({
+            entries,
+            chatMessages: [{ role: 'user', name: '指挥官', content: '可露凯出击' }],
+            config: cfg,
+            fetchImpl: mockProxyFetch,
+        });
+        const res2 = await runSemanticWorldbookSearch({
+            entries,
+            chatMessages: [{ role: 'user', name: '指挥官', content: '可露凯掩护' }],
+            config: cfg,
+            fetchImpl: mockProxyFetch,
+        });
+        assert.equal(res1.modeUsed, 'decision');
+        assert.equal(res2.modeUsed, 'decision');
+        // 首次直连失败 + 代理成功 (2 calls)，第二次命中域名缓存直走 /proxy/ (1 call)
+        assert.equal(calls.length, 3);
+        assert.ok(calls[2].url.startsWith('/proxy/'));
+
+        // 未开启 enableCorsProxy (/proxy/ 返回 404) 时优雅降级并明确提示
+        const resDisabled = await runSemanticWorldbookSearch({
+            entries,
+            chatMessages: [{ role: 'user', name: '指挥官', content: '可露凯整备' }],
+            config: { ...cfg, decisionBase: 'https://cors-disabled.example.com/v1/decisions' },
+            fetchImpl: async (url) => {
+                if (String(url).startsWith('https://')) throw new TypeError('Failed to fetch');
+                return { ok: false, status: 404, clone() { return this; }, text: async () => 'Not Found' };
+            },
+        });
+        assert.equal(resDisabled.modeUsed, 'local');
+        assert.ok(String(resDisabled.trace.fallbackNote || '').includes('enableCorsProxy'));
+    } finally {
+        if (origWindow === undefined) delete globalThis.window; else globalThis.window = origWindow;
+        if (origLocation === undefined) delete globalThis.location; else globalThis.location = origLocation;
+        if (origST === undefined) delete globalThis.SillyTavern; else globalThis.SillyTavern = origST;
+    }
+});
+
+test('Test 21: 收紧关键词检测——不扫 speaker 名字、关键词字面误撞服从 Decision 阈值、BM25 偶发双字重合不虚抬', async () => {
+    clearSwipeCache();
+    // 1) Speaker name must not trigger lexical match when body does not mention it
+    const q = buildRpQuery(
+        [{ is_user: false, name: '沈清秋', mes: '今天天气不错，去喝茶吧。' }],
+        { charName: '沈清秋', userName: '林雾', scanDepth: 2 }
+    );
+    assert.equal(q.qLex.includes('沈清秋'), false, 'qLex 不应拼接 speaker 前缀');
+    assert.equal(q.qSem.includes('沈清秋'), true, 'qSem 仍保留 speaker 供语义模型分辨角色');
+
+    // 2) Decision mode: accidental lexical hit judged irrelevant (rel=0, need=0) must be blocked
+    const entries = [
+        { id: 't:1', uid: '1', title: '霜鸣刃', keys: ['霜鸣刃'], content: '一把古剑' },
+    ];
+    const resDec = await runSemanticWorldbookSearch({
+        entries,
+        chatMessages: [{ is_user: true, name: '林雾', mes: '菜单上有道菜叫霜鸣刃豆腐。' }],
+        config: {
+            mode: 'decision',
+            decisionKey: 'AIzaTest',
+            decisionModel: 'gemini-decision-1',
+            bypassCache: true,
+        },
+        fetchImpl: async () => createJsonResponse({
+            answers: { r_0: { score: 0 }, v_0: { noul: 0.9 }, n_0: { noul: 0.0 } },
+        }),
+    });
+    assert.equal(resDec.selected.length, 0, '关键词字面误撞但 Decision 判无关时应被拦截');
+
+    // 3) Local mode: single accidental bigram overlap must not scale BM25 to 1.0 and falsely trigger
+    const noiseEntries = [
+        { id: 'n:1', uid: '1', title: '古堡秘史', keys: ['吸血鬼'], content: '我们曾经在这里建立防线。' },
+        { id: 'n:2', uid: '2', title: '星际航图', keys: ['跃迁引擎'], content: '银河系边缘的废弃空间站。' },
+    ];
+    const resLocal = await runSemanticWorldbookSearch({
+        entries: noiseEntries,
+        chatMessages: [{ is_user: true, name: '林雾', mes: '我们去吃饭吧。' }],
+        config: { mode: 'local', bypassCache: true },
+    });
+    assert.equal(resLocal.selected.length, 0, '仅偶发单个双字词重合不应在本地模式误触发');
+});
+
+test('Test 22: 默认不限字数/不限时、精简摘要扫描卡与多批次二阶段同场交火精筛', async () => {
+    const hugeEntry = { id: 'huge', uid: 'huge', title: '长设定', content: '设'.repeat(25000), order: 100 };
+    const defaultPacked = packWorldbookEntries({ selected: [{ id: 'huge', title: '长设定', entry: hugeEntry, score: 0.9 }] });
+    assert.equal(defaultPacked.injectedEntries.length, 1);
+    assert.equal(defaultPacked.totalChars, 25000);
+
+    const v2Entry = {
+        id: 'v2_char',
+        uid: 'v2_char',
+        title: '夏安',
+        keys: ['夏安'],
+        content: '长正文',
+        skillMeta: {
+            version: 2,
+            knowledgeType: 'character',
+            description: '喜欢摄影并随身带相机的温和少女。',
+            triggerWhen: '当提及夏安时触发。',
+            entities: ['夏安', 'M200'],
+            implicitTriggers: ['喜欢拍照的姑娘'],
+            excludeWhen: ['纯战斗指令'],
+        },
+    };
+    const compact = buildScanCardText(v2Entry, { compactSkill: true });
+    assert.ok(compact.includes('摘要:喜欢摄影') && compact.includes('实体:夏安、M200'));
+    assert.ok(!compact.includes('触发时机:') && !compact.includes('隐含线索:') && !compact.includes('反例:'));
+
+    const multiEntries = Array.from({ length: 20 }, (_, i) => ({
+        id: `e${i}`,
+        uid: `e${i}`,
+        title: i === 1 ? '真目标' : i === 18 ? '孤批伪正例' : `路人${i}`,
+        keys: [`设定词${i}`],
+        content: `设定正文 ${i}`,
+        skillMeta: { version: 2, description: `概述 ${i}`, entities: [`实体${i}`], triggerWhen: '旧触发', excludeWhen: ['旧反例'] },
+    }));
+    let calls = 0;
+    const cfRes = await runSemanticWorldbookSearch({
+        entries: multiEntries,
+        chatMessages: [{ is_user: true, name: '玩家', mes: '找真目标' }],
+        config: {
+            mode: 'decision',
+            decisionBase: 'https://example.invalid/v1/systemone',
+            decisionKey: 'k',
+            decisionModel: 'subq-test',
+            decisionV2: true,
+            singleQuestion: 'graded',
+            decisionThreshold: 0.55,
+            crossfire: true,
+            compactSkill: true,
+            timeoutMs: 0,
+            bypassCache: true,
+        },
+        fetchImpl: async (_url, init) => {
+            calls++;
+            const body = JSON.parse(init.body);
+            const state = String(body.state || '');
+            assert.ok(!state.includes('触发时机:') && !state.includes('反例:'));
+            const qs = Object.keys(body.questions || {});
+            const isStage2 = qs.length === 2;
+            const answers = {};
+            for (const qk of qs) {
+                const idx = Number(qk.slice(2));
+                const line = state.split('\n').find((l) => l.startsWith(`[E${idx}]`)) || '';
+                if (line.includes('id=e1)')) answers[qk] = { score: isStage2 ? 2.7 : 2.55 };
+                else if (line.includes('id=e18)')) answers[qk] = { score: isStage2 ? 0.9 : 1.86 };
+                else answers[qk] = { score: 0.3 };
+            }
+            return { ok: true, status: 200, json: async () => ({ answers }) };
+        },
+    });
+    assert.equal(calls, 3, '20 条应执行 2 批初筛 + 1 批二阶段同场交火');
+    assert.equal(cfRes.trace.crossfireRan, true);
+    assert.equal(cfRes.trace.crossfirePoolSize, 2);
+    assert.deepEqual(cfRes.selected.map((c) => c.id), ['e1']);
 });
 
 let passed = 0;
