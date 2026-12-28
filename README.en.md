@@ -1,41 +1,33 @@
-# LoreSense (`st-loresense`)
+# LoreSense for SillyTavern
 
-**Zero-Vector, Context-Aware Semantic Worldbook Trigger for SillyTavern** · Sibling project to [LoreCodex](https://github.com/lena13144/lorecodex).
+LoreSense supplements World Info with aliases, title and body search, cached summaries and up to two hops of references. New installations start in local mode. No API key or vector store is required. [中文说明](README.md)
 
-Reads native SillyTavern World Info (`worldbook.json` and Character Card V2) directly in the browser with zero external runtime dependencies and zero vector database maintenance.
+## Setup
 
-## Why LoreSense?
+Enable **本聊天持续复用** under **试查** or expand the result above the message box and click **开启持续复用**. This chat keeps its last retrieval across retries and new turns until you turn the switch off. If no result exists, the next generation searches once. Preview runs separately and can incur charges. Edited, removed, muted or ineligible entries are skipped. Native activation and constant entries still follow their usual rules. Switch off to search again on the next generation. The setting and references persist per chat when IndexedDB is available.
 
-| Approach | Subtext / Metaphor Recall | Anti-OOC Vibe Gating | Added TTFT | Extra Cost / Turn | Maintenance |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Native ST Keywords** | Weak (missed keyword = 0 hits) | None | 0ms | \$0 | Endless synonyms & regexes |
-| **Vector RAG** | Mediocre (lossy compression) | Weak | 0.3–0.8s | Re-embed on edits | Stale vector DB overhead |
-| **Agentic Worldbook** | Strong | Strong | 4–12s | High (multi-turn LLM) | JSON/tool-call fragility |
-| **LoreSense** | **Strong (full-catalog graded Decision)** | **Strong (vibe gating + two-stage crossfire)** | **0.6–1.5s** | **Tiny (or \$0 local)** | **Zero indexing, drop-in** |
+**结合本轮回复角色检索** in **设置** identifies the responding character separately from the dialogue. Online searches include the character name when enabled. Local retrieval can recognize profiles by their author-provided titles and fields, with support for configured aliases. Speaker labels do not count as keyword hits. Turn this off for narrator or ensemble cards if needed. Short replies and gestures can still need voice, relationship or memory information. Matching chapters with equal scores and order can be reordered by conversation evidence. Sharing a title alone never eliminates complementary passages.
 
-## Key Engineering Highlights
+Place the folder containing `manifest.json` in `public/scripts/extensions/third-party/st-loresense` and refresh. The interface is in Chinese.
 
-- **No Keyword Gatekeeping**: In Decision mode, every active green-dot entry is scored semantically via compact scan cards with UnivR2 graded single-question scoring—and when entries span multiple batches, a second-stage head-to-head crossfire pass rescores finalists together.
-- **Whole-Entry Injection, Unlimited by Default**: Never slices individual worldbook entries mid-sentence and imposes no artificial entry count cap—relevant entries above the threshold (default `0.55`) are injected verbatim, with total character ceiling defaulting to `0` (unlimited; optional `16k / 32k` in Advanced settings).
-- **0-LLM Runtime + One-Time Skill Builder**: Runs with zero generative LLM calls per turn (full-catalog Decision gating); optionally uses a sidecar LLM offline to incrementally build & cache concise Skill V2 summaries (`description` + `triggerWhen`) for plain worldbooks.
-- **Prompt Cache Protection**: Injects dynamic entries at `Depth 3` by default so your main model's System Prompt KV Cache stays intact.
-- **Resilient Runtime**: Unlimited timeout by default (`timeoutMs: 0`; optional ms circuit breaker with silent fallback to local lexical + BM25F), Decision-first `auto` mode with automatic endpoint schema negotiation, native `ACU_SKILL_META` support + incremental LLM Skill builder, automatic skipping of external DB/machine-ID entries, Decision multi-key round-robin & instant 429 failover, 0ms Swipe cache (preserves `sticky`/`cooldown` on regenerations), `NOT_ANY` hard guardrails, and ReDoS-safe regex handling.
+- **书架** selects active books. Create or edit a local copy, import World Info JSON or a V2 character book, or load the demo. Local export produces a World Info file and preserves extension fields. Edit native books in SillyTavern.
+- **试查** previews a proposed message against the current chat without advancing timers. Leave it blank to inspect the current chat. Expand results for sources, reasons and full text. The generation display reports ST activation when the scan event is available. Subsequent regex processing can still change the prompt.
+- **设置** controls retrieval, aliases, the local character budget and depth, optional services and backups. Local books and runtime state live in browser IndexedDB. Snapshots may include legacy character memories. This version does not run simulations, character scripts or automatic observations.
 
-## Install in SillyTavern
+## Compatibility
 
-Paste the repository URL into SillyTavern's **Install Extension** dialog:
+By default, ST retains its own triggers. LoreSense submits additional suggestions through disposable scan entries and external activation for timed entries. Native positions, groups, probabilities, timers, roles and token budget remain under ST control. Muting stops recommendations and cannot silence independent native triggers.
 
-```text
-https://github.com/lena13144/st-loresense
-```
+Enable **接管原生普通绿灯** to skip ordinary non-recommended entries in selected native books. Timed entries, explicit decorators, special scan sources, delayed recursion, dynamic key macros and external indexes retain native handling. Fallback after online retrieval failure returns to additive scanning. Native integration requires `getSortedEntries`, `WORLDINFO_ENTRIES_LOADED` and `WORLDINFO_FORCE_ACTIVATE`. Older hosts can use local imports.
 
-## Quick Verification
+Local imports use whole entries in a combined prompt at depth 3 by default. The character cap counts body text only and zero means unlimited. Local graph expansion, ranking and turn timers differ from ST recursion and group selection. Use native mounting for exact placement and author-specific ST features. Duplicate local bodies yield to active native books. An optional keyword-only flag is stored under `extensions.loresense.keywordOnly`.
 
-```bash
-# Run the 21-scenario automated test suite (Node.js 18+, zero deps)
-node tests/run_tests.mjs
+## Privacy and verification
 
-# Preview the interactive UI & side-by-side comparison demo
-python3 -m http.server 8765
-# Open http://127.0.0.1:8765/ui/preview.html
-```
+Online scoring sends recent messages, scene notes and scan cards to configured providers. Automatic fallback can use other configured services. Keys are stored with ST settings. Manual summary generation sends eligible entry bodies to the configured language model even in local retrieval mode.
+
+Run `npm test` for regression tests and a 20-message demo comparison. The baseline uses direct lexical rules only. Run a local HTTP server in this folder and open `ui/preview.html` to try the real panel without ST.
+
+Optional live benchmark for gemini-decision-2: set GEMINI_API_KEYS in the local environment, then run `node tests/decision-live.mjs decision-live-linked.jsonl 32 all`. Add `pure` after `all` and choose a different output file to disable BM25F and graph expansion. Each run sends the demo entries and test sentences to Google and may incur charges. Normal tests stay offline.
+
+The bundled demo includes 11 embedded Skill V2 records built through DeepRelay. In settings, expand 检索摘要 · Skill and uncheck the compact option to send trigger conditions, implicit cues and exclusions with the summary. Use separate outputs with `32 all linked compact` and `32 all linked full` to run the two live comparisons. The original demo is retained for offline tests.

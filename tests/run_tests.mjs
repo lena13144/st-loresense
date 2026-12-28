@@ -4,6 +4,7 @@
  * retrieval engine (local/rerank/decision/hybrid/1-shot LLM), injector, and storage.
  */
 
+import { registerRetrievalTests } from './retrieval.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
@@ -810,7 +811,7 @@ test('Test 21: 收紧关键词检测——不扫 speaker 名字、关键词字�
     assert.equal(resLocal.selected.length, 0, '仅偶发单个双字词重合不应在本地模式误触发');
 });
 
-test('Test 22: 默认不限字数/不限时、精简摘要扫描卡与多批次二阶段同场交火精筛', async () => {
+test('Test 22: 默认不限字数/不限时、第一阶段摘要宽召回与二阶段原文确认', async () => {
     const hugeEntry = { id: 'huge', uid: 'huge', title: '长设定', content: '设'.repeat(25000), order: 100 };
     const defaultPacked = packWorldbookEntries({ selected: [{ id: 'huge', title: '长设定', entry: hugeEntry, score: 0.9 }] });
     assert.equal(defaultPacked.injectedEntries.length, 1);
@@ -879,11 +880,13 @@ test('Test 22: 默认不限字数/不限时、精简摘要扫描卡与多批次�
             return { ok: true, status: 200, json: async () => ({ answers }) };
         },
     });
-    assert.equal(calls, 3, '20 条应执行 2 批初筛 + 1 批二阶段同场交火');
+    assert.equal(calls, 3, '20 条应执行 2 批初筛 + 1 批二阶段原文确认');
     assert.equal(cfRes.trace.crossfireRan, true);
     assert.equal(cfRes.trace.crossfirePoolSize, 2);
     assert.deepEqual(cfRes.selected.map((c) => c.id), ['e1']);
 });
+
+registerRetrievalTests(test);
 
 let passed = 0;
 let failed = 0;

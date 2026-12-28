@@ -27,6 +27,7 @@ export function packWorldbookEntries({
     const injectedEntries = [];
     const overflowedEntries = [];
     const seen = new Set();
+    const bodies = new Set();
     let totalChars = 0;
     let selectedInjectedCount = 0;
 
@@ -41,6 +42,10 @@ export function packWorldbookEntries({
             ? item
             : { id, title: entry.title || entry.comment || id, entry, score: countTowardEntryCap ? 0 : 1, sources: countTowardEntryCap ? [] : ['constant'] };
 
+        if (!body.trim() || bodies.has(body.trim())) {
+            overflowedEntries.push({ ...normalized, reason: body.trim() ? '正文重复' : '正文为空' });
+            return;
+        }
         if (countTowardEntryCap && selectedInjectedCount >= entryCap) {
             overflowedEntries.push({ ...normalized, reason: '超出条数上限' });
             return;
@@ -48,6 +53,7 @@ export function packWorldbookEntries({
 
         if (totalChars + len <= ceiling) {
             if (id) seen.add(id);
+            bodies.add(body.trim());
             totalChars += len;
             if (countTowardEntryCap) selectedInjectedCount++;
             injectedEntries.push(normalized);
@@ -61,7 +67,7 @@ export function packWorldbookEntries({
         const filteredPinned = onlyLocal
             ? pinned.filter((p) => (p?.entry?._bookSource || p?._bookSource) === 'local')
             : pinned;
-        const sortedPinned = [...filteredPinned].sort((a, b) => (Number(a?.entry?.order ?? a?.order ?? 100)) - (Number(b?.entry?.order ?? b?.order ?? 100)));
+        const sortedPinned = [...filteredPinned].sort((a, b) => (Number(b?.entry?.order ?? b?.order ?? 100)) - (Number(a?.entry?.order ?? a?.order ?? 100)));
         for (const p of sortedPinned) tryAdd(p);
     }
 

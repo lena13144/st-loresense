@@ -115,6 +115,8 @@ export async function fetchWithStCorsProxyFallback(runnerFetch, url, init, mode 
     }
 }
 
+// A throughput quota cannot be fixed by splitting the same payload into more requests.
+const RATE_WINDOW_RE = /\b(?:tokens?|requests?)\s*(?:per|\/)\s*(?:min(?:ute)?|sec(?:ond)?|hour|day|[ms])\b|\b(?:tpm|rpm|rpd)\b/i;
 const QUOTA_EXHAUSTED_RE = /insufficient[_\s-]*quota|billing|credit(?:s)?\s*(?:exhausted|depleted|limit)|quota\s*(?:exceeded|exhausted|depleted)/i;
 
 const PAYLOAD_LIMIT_RE = new RegExp(
@@ -127,9 +129,7 @@ const PAYLOAD_LIMIT_RE = new RegExp(
         'at\\s*most\\s*\\d+\\s*(?:questions|items|documents|entries|tokens?)',
         'max(?:imum)?\\s*(?:number\\s*of\\s*)?(?:\\d+\\s*)?(?:questions|items|documents|entries|batch\\s*size)(?:\\s*(?:exceed(?:ed)?|reached|limit|allowed|is\\b))?',
         '(?:questions|items|documents|entries)\\s*(?:limit|count)\\s*(?:exceed(?:ed)?|reached)',
-        'input\\s*tokens?\\s*(?:per\\s*minute|limit|exceed(?:ed)?|too\\s*large)',
-        'tokens?\\s*per\\s*minute',
-        'tpm\\s*(?:limit|exceed(?:ed)?)',
+        'input\\s*tokens?\\s*(?:limit|exceed(?:ed)?|too\\s*large)',
         'token\\s*limit\\s*(?:exceed(?:ed)?|reached)',
         'context[_\\s-]*(?:length|window|size)?\\s*(?:exceed(?:ed)?|overflow|limit|too\\s*long)',
         'max(?:imum)?[_\\s-]*(?:context|token|input|content|prompt|request|body|payload)[_\\s-]*(?:length|size|tokens?|limit)?\\s*(?:exceed(?:ed)?|reached|is\\b)',
@@ -142,7 +142,7 @@ const PAYLOAD_LIMIT_RE = new RegExp(
 export function isPayloadLimitMessage(text) {
     const msg = String(text || '');
     if (!msg) return false;
-    if (QUOTA_EXHAUSTED_RE.test(msg)) return false;
+    if (RATE_WINDOW_RE.test(msg) || QUOTA_EXHAUSTED_RE.test(msg)) return false;
     return PAYLOAD_LIMIT_RE.test(msg);
 }
 
@@ -151,7 +151,7 @@ export function isSplittableLimitError(err) {
     const msg = String(err?.message || '');
     if (st === 413) return true;
     if (st === 500 || st === 400 || st === 422) return isPayloadLimitMessage(msg);
-    if (st === 429) return Boolean(err?.isTokenLimit) || isPayloadLimitMessage(msg);
+    if (st === 429) return err?.isTokenLimit ?? isPayloadLimitMessage(msg);
     return false;
 }
 

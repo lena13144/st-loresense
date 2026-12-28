@@ -1,12 +1,12 @@
 {
-    "display_name": "LoreSense 语义世界书 (st-loresense)",
+    "display_name": "LoreSense 世界书",
     "loading_order": 45,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "LoreSense",
-    "version": "0.1.0",
+    "version": "0.2.5",
     "homePage": "https://github.com/lena13144/st-loresense",
     "generate_interceptor": "loreSenseGenerateInterceptor",
     "auto_update": false

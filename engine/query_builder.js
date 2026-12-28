@@ -61,7 +61,7 @@ export function fnv1a64Hex(text) {
 const DEFAULT_STRIP_TAGS_RE =
     /<([^\s<>/"'=]*(?:think|thought|cot|reason|analy|scratchpad|monolog|inner_|plan|reflect|ooc|status|hud|panel|style|script|updatevar|tableedit|details|recall|supplement|bbi_image|source_reference|思考|思维|推理|推演|分析|构思|草稿|自检|内心|心里话|独白|幕后|状态栏|面板|变量)[^\s<>/"'=]*)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
 
-function stripTaggedBlocks(text, stripTags = '', reasoningDelims = null) {
+export function stripTaggedBlocks(text, stripTags = '', reasoningDelims = null) {
     let s = String(text ?? '');
     const taggedUser = s.match(/<本轮用户输入(?:\s[^>]*)?>([\s\S]*?)<\/本轮用户输入>/i);
     if (taggedUser) s = taggedUser[1];
@@ -120,7 +120,7 @@ function effectiveLength(text) {
     return String(text || '').replace(/[\s\p{P}\p{S}]/gu, '').length;
 }
 
-function normalizeAliases(aliases) {
+export function normalizeAliases(aliases) {
     const list = [];
     if (!aliases) return list;
     if (Array.isArray(aliases)) {
@@ -202,6 +202,8 @@ export function buildRpQuery(
         turnMaxChars = 0,
         stripTags = '',
         reasoningDelims = null,
+        strictDepth = false,
+        roleContext = true,
     } = {}
 ) {
     const ctx = { charName: String(charName || ''), userName: String(userName || '') };
@@ -228,7 +230,7 @@ export function buildRpQuery(
     const hasStrongDeictic = CN_DEICTIC_RE.test(latestUserText) || EN_DEICTIC_RE.test(latestUserText);
     const isShortOrDeictic = effLen < 18 || (effLen < 42 && hasStrongDeictic);
 
-    const semWindowSize = isShortOrDeictic ? Math.max(safeDepth, 5) : Math.max(safeDepth, 2);
+    const semWindowSize = strictDepth ? safeDepth : isShortOrDeictic ? Math.max(safeDepth, 5) : Math.max(safeDepth, 2);
     const lexMessages = normalized.slice(-safeDepth);
     const semMessages = normalized.slice(-semWindowSize);
 
@@ -251,15 +253,22 @@ export function buildRpQuery(
     });
 
     const semSections = [];
+    // Identify who will reply even on a first user message or after a speaker
+    // change in a group chat. Never turn this into an author keyword match.
+    if (roleContext && ctx.charName.trim() && semMessages.length) {
+        semSections.push('[本轮回复角色] ' + ctx.charName.replace(/[\r\n]+/g, ' ').trim());
+    }
     if (resolvedSceneNote) {
         semSections.push(`[当前场景] ${Number.isFinite(turnCap) ? compressTurnText(resolvedSceneNote, turnCap) : resolvedSceneNote}`);
     }
     if (cleanStickyTitles.length > 0) semSections.push(`[延续条目] ${cleanStickyTitles.join('、')}`);
     if (mentionedEntities.length > 0) semSections.push(`[提及实体] ${mentionedEntities.join('、')}`);
     if (semMessages.length > 0) {
-        const turnLines = semMessages.map((m) => (
-            `${m.speaker}: ${Number.isFinite(turnCap) ? compressTurnText(m.text, turnCap) : m.text}`
-        ));
+        const turnLines = semMessages.map((m, i) => {
+            const role = m.isUser ? '用户' : '角色';
+            const prefix = roleContext ? '[' + (i === semMessages.length - 1 ? '最近一条·' : '') + role + '] ' : '';
+            return prefix + m.speaker + ': ' + (Number.isFinite(turnCap) ? compressTurnText(m.text, turnCap) : m.text);
+        });
         semSections.push(`[近期对话]\n${turnLines.join('\n')}`);
     }
 
@@ -267,6 +276,7 @@ export function buildRpQuery(
 
     const cachePayload = JSON.stringify({
         c: ctx.charName,
+        roleContext,
         u: ctx.userName,
         s: resolvedSceneNote,
         st: cleanStickyTitles,
@@ -278,6 +288,7 @@ export function buildRpQuery(
     return {
         qLex,
         qSem,
+        recentSpeakers: [...new Set(lexMessages.filter(m => !m.isUser).map(m => String(m.speaker)))],
         latestUserText,
         isShortOrDeictic,
         semWindowSize: semMessages.length,

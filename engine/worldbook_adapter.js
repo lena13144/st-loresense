@@ -215,8 +215,6 @@ export function safeCompileRegex(pattern, { caseSensitive = false } = {}) {
 
     if (!parsed.isLiteral) {
         flags = caseSensitive ? '' : 'i';
-    } else if (!caseSensitive && !flags.includes('i')) {
-        flags += 'i';
     }
     flags = Array.from(new Set(flags.split(''))).join('');
 
@@ -266,8 +264,17 @@ export function extractAcuSkillMeta(rawComment) {
             const parsed = JSON.parse(match[1].trim());
             const description = typeof parsed?.description === 'string' ? parsed.description.trim() : '';
             const triggerWhen = typeof parsed?.triggerWhen === 'string' ? parsed.triggerWhen.trim() : '';
-            if (description || triggerWhen) {
-                skillMeta = { description, triggerWhen };
+            if (description || triggerWhen || Array.isArray(parsed?.implicitTriggers)) {
+                const phrases = key => Array.isArray(parsed[key])
+                    ? parsed[key].filter(v => typeof v === 'string' && v.trim()).slice(0, 32) : [];
+                skillMeta = { description, triggerWhen, entities: phrases('entities'),
+                    implicitTriggers: phrases('implicitTriggers'), excludeWhen: phrases('excludeWhen') };
+                if (parsed.descriptionOnly === true) skillMeta.descriptionOnly = true;
+                if (parsed.version === 2 || parsed.schemaVersion === 2) {
+                    skillMeta.version = skillMeta.schemaVersion = 2;
+                    if (typeof parsed.loreSenseHash === 'string') skillMeta.loreSenseHash = parsed.loreSenseHash;
+                    skillMeta.knowledgeType = typeof parsed.knowledgeType === 'string' ? parsed.knowledgeType.trim().slice(0, 32) : '';
+                }
             }
         } catch {
             // Ignore malformed skill meta comment
@@ -318,14 +325,14 @@ function normalizeRawEntry(raw, index, bookId, bookName) {
                     ? !source.enabled
                     : false;
 
-    const constant = Boolean(source.constant || ext.constant);
+    const constant = Boolean(source.constant ?? ext.constant);
     const selective =
         typeof source.selective === 'boolean'
             ? source.selective
             : secondaryKeys.length > 0;
 
     const selectiveLogic = normalizeSelectiveLogic(
-        source.selectiveLogic ?? ext.selectiveLogic ?? source.selective_logic
+        source.selectiveLogic ?? ext.selectiveLogic ?? ext.selective_logic ?? source.selective_logic
     );
 
     const useRegex = Boolean(source.useRegex ?? source.use_regex ?? ext.use_regex);
@@ -333,7 +340,8 @@ function normalizeRawEntry(raw, index, bookId, bookName) {
     const matchWholeWords = Boolean(source.matchWholeWords ?? source.match_whole_words ?? ext.match_whole_words);
 
     const order = toNumber(source.order ?? source.insertion_order ?? source.priority, 100);
-    const position = toNumber(source.position ?? ext.position, 4);
+    const position = toNumber(source.position, toNumber(ext.position,
+        source.position === 'before_char' ? 0 : source.position === 'after_char' ? 1 : 4));
     const depth = toNumber(source.depth ?? ext.depth, 3);
     const probability = toNumber(source.probability ?? ext.probability, 100);
     const group = String(source.group ?? ext.group ?? '').trim();
@@ -368,6 +376,8 @@ function normalizeRawEntry(raw, index, bookId, bookName) {
         position,
         depth,
         probability,
+        useProbability: source.useProbability ?? ext.useProbability ?? ext.use_probability ?? true,
+        scanDepth: toNumber(source.scanDepth ?? ext.scanDepth ?? ext.scan_depth, null),
         group,
         groupWeight,
         groupOverride,
@@ -388,7 +398,13 @@ function normalizeRawEntry(raw, index, bookId, bookName) {
 export function parseWorldbookJson(rawJson, { bookId, bookName, name } = {}) {
     const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
 
+    function unpack(entries) {
+        if (!entries || typeof entries !== 'object') throw new Error('世界书的 entries 需要是对象或数组');
+        return Array.isArray(entries) ? entries : Object.entries(entries).map(([uid, row]) =>
+            row && typeof row === 'object' ? { ...row, uid: row.uid ?? row.id ?? uid } : row);
+    }
     let rawEntriesList = [];
+    let bookFields = {};
     let inferredName = '';
 
     if (Array.isArray(parsed)) {
@@ -397,18 +413,20 @@ export function parseWorldbookJson(rawJson, { bookId, bookName, name } = {}) {
         if (parsed.data?.character_book?.entries) {
             const cb = parsed.data.character_book;
             inferredName = cb.name || parsed.data.name || parsed.name || '';
-            rawEntriesList = Array.isArray(cb.entries) ? cb.entries : Object.values(cb.entries);
+            rawEntriesList = unpack(cb.entries);
+            const { entries, ...extra } = cb;
+            bookFields = deepCloneJson(extra);
         } else if (parsed.character_book?.entries) {
             const cb = parsed.character_book;
             inferredName = cb.name || parsed.name || '';
-            rawEntriesList = Array.isArray(cb.entries) ? cb.entries : Object.values(cb.entries);
+            rawEntriesList = unpack(cb.entries);
+            const { entries, ...extra } = cb;
+            bookFields = deepCloneJson(extra);
         } else if (parsed.entries !== undefined) {
             inferredName = parsed.name || '';
-            rawEntriesList = Array.isArray(parsed.entries)
-                ? parsed.entries
-                : parsed.entries && typeof parsed.entries === 'object'
-                    ? Object.values(parsed.entries)
-                    : [];
+            rawEntriesList = unpack(parsed.entries);
+            const { entries, ...extra } = parsed;
+            bookFields = deepCloneJson(extra);
         } else {
             throw new Error('不支持的世界书 JSON 格式：未找到 entries 或 character_book 字段');
         }
@@ -425,9 +443,14 @@ export function parseWorldbookJson(rawJson, { bookId, bookName, name } = {}) {
             .replace(/^_+|_+$/g, '') ||
         'default_book';
 
-    const entries = rawEntriesList.map((raw, idx) =>
-        normalizeRawEntry(raw, idx, resolvedBookId, resolvedBookName)
-    );
+    const used = new Set();
+    const entries = rawEntriesList.map((raw, idx) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('无效条目 #' + idx);
+        const entry = normalizeRawEntry(raw, idx, resolvedBookId, resolvedBookName);
+        if (used.has(entry.uid)) throw new Error('重复的条目 UID ' + entry.uid);
+        used.add(entry.uid);
+        return entry;
+    });
 
     let constantCount = 0;
     let activeCount = 0;
@@ -447,6 +470,7 @@ export function parseWorldbookJson(rawJson, { bookId, bookName, name } = {}) {
     return {
         bookId: resolvedBookId,
         bookName: resolvedBookName,
+        bookFields,
         entries,
         stats: {
             total: entries.length,
@@ -478,8 +502,9 @@ export function exportWorldbookJson(book) {
             : rawUid;
 
         const rawBaseComment = typeof base.comment === 'string' ? base.comment : '';
+        const clean = extractAcuSkillMeta(rawBaseComment).cleanComment;
         const preservedComment =
-            rawBaseComment && ACU_COMMENT_BLOCKS_RE.test(rawBaseComment) && extractAcuSkillMeta(rawBaseComment).cleanComment === (entry.title ?? '')
+            rawBaseComment && ACU_COMMENT_BLOCKS_RE.test(rawBaseComment) && (!clean || clean === (entry.title ?? ''))
                 ? rawBaseComment
                 : (entry.title ?? base.comment ?? '');
         ACU_COMMENT_BLOCKS_RE.lastIndex = 0;
@@ -515,10 +540,15 @@ export function exportWorldbookJson(book) {
             merged.useRegex = Boolean(entry.useRegex);
         }
 
-        outEntries[String(uid)] = merged;
+        for (const key of ['matchWholeWords', 'caseSensitive']) {
+            if (base[key] === null && !entry[key]) merged[key] = null;
+        }
+        if (entry.scanDepth != null) merged.scanDepth = entry.scanDepth;
+        if (entry.useProbability != null) merged.useProbability = entry.useProbability;
+        Object.defineProperty(outEntries, String(uid), { value: merged, enumerable: true, writable: true, configurable: true });
     });
 
-    return { entries: outEntries };
+    return { ...deepCloneJson(book?.bookFields || {}), entries: outEntries };
 }
 
 function testSingleKey(rawKey, scanText, { useRegex = false, caseSensitive = false, matchWholeWords = false }) {
@@ -633,7 +663,7 @@ export function matchEntryLexical(entry, scanText, options = {}) {
         ))
         : [];
 
-    return { matched, excluded, matchedKeys };
+    return { matched, excluded, matchedKeys, secondaryFailed: !secondaryPassed };
 }
 
 const linkId = (entry, idx) => String(entry?.id ?? entry?.uid ?? idx);
@@ -653,13 +683,14 @@ export function createLinkLookup(entries, cache = null) {
             }
             const keys = normalizeKeyList(entry.keys ?? entry.key);
             for (const k of keys) {
-                if (k.length < 2 || k.startsWith('/')) continue;
+                // Short incidental words in long profiles do not establish a link.
+                if (k.length < 3 || k.startsWith('/')) continue;
                 const lower = k.toLowerCase();
                 if (seen.has(lower)) continue;
                 seen.add(lower);
                 terms.push({ term: k, lower, weight: 0.85 });
             }
-            return { id, terms };
+            return { id, terms, caseSensitive: Boolean(entry.caseSensitive), matchWholeWords: Boolean(entry.matchWholeWords) };
         })
         .filter((t) => t.terms.length > 0);
 
@@ -686,7 +717,7 @@ export function createLinkLookup(entries, cache = null) {
             let bestTerm = '';
             let bestWeight = 0;
             for (const { term, lower, weight } of target.terms) {
-                if (contentLower.includes(lower)) {
+                if (contentLower.includes(lower) && testSingleKey(term, content, target)) {
                     const score = weight * (term.length >= 4 ? 1.1 : 1.0);
                     if (score > bestWeight) {
                         bestWeight = score;
@@ -726,7 +757,15 @@ export function buildLinkGraph(entries = []) {
  * instead of truncating long entry bodies.
  * Never alters or truncates the original entry content used for final injection.
  */
-export function buildScanCardText(entry, { charName = '', userName = '', maxChars = 2000, compactSkill = false } = {}) {
+export function buildScanCardText(entry, {
+    charName = '',
+    userName = '',
+    maxChars = 2000,
+    compactSkill = false,
+    // The first retrieval pass may use the generated Skill summary. A later
+    // confirmation pass can explicitly ask for the author's source text.
+    useSkill = true,
+} = {}) {
     if (!entry) return '';
     const macroOpts = { charName, userName };
     const rawTitle = String(entry.title || entry.comment || '');
@@ -739,7 +778,7 @@ export function buildScanCardText(entry, { charName = '', userName = '', maxChar
     if (title) parts.push(`[${title}]`);
     if (keys.length) parts.push(`关键词:${keys.join('、')}`);
 
-    if (skill && (skill.description || skill.triggerWhen)) {
+    if (useSkill && skill && (skill.description || skill.triggerWhen)) {
         const desc = resolveReadOnlyMacros(skill.description || '', macroOpts).replace(/\s+/g, ' ').trim();
         const trig = resolveReadOnlyMacros(skill.triggerWhen || '', macroOpts).replace(/\s+/g, ' ').trim();
         if (compactSkill) {

@@ -1,716 +1,466 @@
-/**
- * LoreSense - Pure Native DOM UI Controller
- * Works identically inside SillyTavern and standalone ui/preview.html.
- */
+import { exportWorldbookJson } from '../engine/worldbook_adapter.js';
+import { normalizeAliases } from '../engine/query_builder.js';
 
-const DRIVE_MODES = [
-    { value: 'auto', label: '自动' },
-    { value: 'decision', label: 'Decision' },
-    { value: 'local', label: '纯本地' },
-];
+const modes = { auto: '自动', local: '本地', decision: 'Decision', llm: '语言模型', rerank: '重排' };
+function node(tag, text, className) {
+    const el = document.createElement(tag);
+    if (text != null) el.textContent = text;
+    if (className) el.className = className;
+    return el;
+}
 
-const CHAR_CAP_TIERS = [
-    { value: 0, label: '不限（默认）' },
-    { value: 16000, label: '16k' },
-    { value: 32000, label: '32k' },
-];
+function button(text, action, className = '') {
+    const el = node('button', text, className);
+    el.type = 'button';
+    el.onclick = action;
+    return el;
+}
 
-const ENGINE_LABELS = {
-    paused: '已暂停',
-    local: '纯本地',
-    decision: 'Decision',
-};
+function fold(label, className = '') {
+    const details = node('details', null, className);
+    details.append(node('summary', label));
+    return details;
+}
 
-const SOURCE_BADGE_MAP = {
-    semantic: { label: '语义', kind: 'semantic' },
-    decision: { label: '语义', kind: 'semantic' },
-    keyword: { label: '关键词', kind: 'keyword' },
-    bm25: { label: '关键词', kind: 'keyword' },
-    two_hop: { label: '2-Hop', kind: 'twohop' },
-    twohop: { label: '2-Hop', kind: 'twohop' },
-    sticky: { label: '粘性', kind: 'sticky' },
-    constant: { label: '蓝灯', kind: 'sticky' },
-};
-
-function el(tag, attrs = {}, children = []) {
-    const node = document.createElement(tag);
-    for (const [key, val] of Object.entries(attrs || {})) {
-        if (val === undefined || val === null || val === false) continue;
-        if (key === 'className') node.className = String(val);
-        else if (key === 'text') node.textContent = String(val);
-        else if (key === 'dataset' && typeof val === 'object') {
-            for (const [dk, dv] of Object.entries(val)) {
-                if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
+function listHits(container, result, mute) {
+    const { selected, pinned, dropped, modeUsed, tookMs, fallbackNote, confirmed, reused } = result;
+    const extra = selected.filter(h => !h.isExplicit && !h.isSticky).length;
+    const hits = [...selected, ...pinned];
+    const chars = hits.reduce((sum, h) => sum + h.entry.content.length, 0);
+    container.replaceChildren();
+    if (fallbackNote) container.append(node('p', fallbackNote, 'ls-warn'));
+    if (result.trace?.heldSkipped) container.append(node('p', '已跳过 ' + result.trace.heldSkipped +
+        ' 条有变动或当前不可用的资料。关闭持续复用可在下轮重新检索。', 'ls-warn'));
+    const line = node('div', null, 'ls-row');
+    line.append(node('strong', (confirmed ? '已采用 ' : '推荐 ') + hits.length + ' 条'),
+        node('span', modes[modeUsed] + ' · ' + (result.trace?.strategyUsed === 'hold' ? '已复用' : reused ? '缓存' : tookMs + ' ms'), 'ls-muted'));
+    container.append(line, node('p', '关键词 ' + selected.filter(h => h.isExplicit).length +
+        ' · 补充 ' + extra + ' · 延续 ' + selected.filter(h => !h.isExplicit && h.isSticky).length +
+        ' · 常驻 ' + pinned.length + ' · ' + chars + ' 字', 'ls-muted'));
+    if (result.nativeExtra?.length) {
+        const extra = fold('酒馆另行触发 · ' + result.nativeExtra.length);
+        extra.append(node('p', result.nativeExtra.map(e => e.title).join('、'), 'ls-muted'));
+        container.append(extra);
+    }
+    if (!hits.length) container.append(node('p', '没有命中。可在书架里查找条目，核对关键词和启用状态。'));
+    function fill(target, items, active) {
+        let offset = 0;
+        function more() {
+            for (const hit of items.slice(offset, offset + 30)) {
+                const box = fold(hit.title, 'ls-hit');
+                const summary = box.firstChild;
+                summary.append(node('span', hit.reason, 'ls-reason'));
+                box.ontoggle = () => {
+                    if (!box.open || box.childElementCount > 1) return;
+                    box.append(node('p', hit.entry.bookName + ' · #' + hit.entry.uid + ' · ' +
+                        hit.entry.content.length + ' 字' + (hit.score != null ? ' · 得分 ' + hit.score.toFixed(2) : ''), 'ls-muted'),
+                        node('div', hit.entry.content, 'ls-body'));
+                    if (active && !(hit.entry._native && hit.entry.constant)) box.append(button(hit.entry._native ? '本局停止推荐此条' : '本局屏蔽此条', () => mute(hit.id, true)));
+                };
+                target.append(box);
             }
-        } else if (key.startsWith('on') && typeof val === 'function') {
-            node.addEventListener(key.slice(2).toLowerCase(), val);
-        } else if (key in node && key !== 'list' && key !== 'type') {
-            node[key] = val;
-        } else {
-            node.setAttribute(key, val === true ? '' : String(val));
+            offset += 30;
+            if (offset < items.length) target.append(button('显示更多', e => { e.target.remove(); more(); }));
         }
+        more();
     }
-    const list = Array.isArray(children) ? children : [children];
-    for (const child of list) {
-        if (child === null || child === undefined || child === false) continue;
-        node.appendChild(
-            typeof child === 'string' || typeof child === 'number'
-                ? document.createTextNode(String(child))
-                : child
-        );
+    fill(container, hits, true);
+    if (dropped.length) {
+        const other = fold('未采用 · ' + dropped.length, 'ls-other');
+        other.ontoggle = () => {
+            if (other.open && other.childElementCount === 1) fill(other, dropped, false);
+        };
+        container.append(other);
     }
-    return node;
 }
 
-function fmtScore(v) {
-    if (typeof v !== 'number' || Number.isNaN(v)) return '--';
-    return v.toFixed(2);
+export function mountStatusCapsule(host, controller) {
+    const root = fold('LoreSense', 'ls-app ls-status');
+    const body = node('div');
+    root.append(body);
+    host.replaceChildren(root);
+    let holding = false;
+    return { update({ state, result, error, holdReuse }) {
+        if (holdReuse !== undefined) holding = holdReuse;
+        if (state === 'idle' || state === 'paused') holding = false;
+        body.replaceChildren();
+        root.hidden = state === 'idle' || state === 'paused';
+        root.firstChild.textContent = 'LoreSense · ' + (result
+            ? (holding ? '持续复用 · ' : '') + (result.confirmed ? '采用 ' : '推荐 ') + (result.selected.length + result.pinned.length) + ' 条'
+            : error || '检索中…');
+        if (result) {
+            listHits(body, result, (id, muted) => controller.onToggleMute(id, muted));
+            const toggle = button(holding ? '关闭复用，下轮重新检索' : '开启持续复用', async () => {
+                try { await controller.onHoldReuse(!holding); }
+                catch (err) { body.prepend(node('p', err.message, 'ls-warn')); }
+            });
+            toggle.setAttribute('aria-pressed', String(holding));
+            body.prepend(toggle);
+        }
+        else root.open = false;
+    } };
 }
 
-function fmtSec(ms) {
-    if (typeof ms !== 'number' || Number.isNaN(ms) || ms < 0) return '0.00s';
-    return `${(ms / 1000).toFixed(2)}s`;
-}
-
-function detectEngineKey(cfg) {
-    if (!cfg?.enabled) return 'paused';
-    const mode = String(cfg.mode || 'auto').toLowerCase();
-    const hasDecision = Boolean(cfg.decisionKeys || cfg.decisionKey || cfg.decisionBase);
-    if (mode === 'local') return 'local';
-    if (hasDecision) return 'decision';
-    return 'local';
-}
-
-function renderHitCard(hit, { mutedIds = new Set(), onToggleMute }) {
-    const id = String(hit.id ?? hit.entry?.id ?? '');
-    const isMuted = mutedIds.has(id);
-    const sources = Array.isArray(hit.sources) && hit.sources.length ? hit.sources : ['semantic'];
-    const uniqueBadges = [];
-    const seenKinds = new Set();
-    for (const s of sources) {
-        const info = SOURCE_BADGE_MAP[String(s).toLowerCase()] || { label: String(s), kind: 'semantic' };
-        const dedupeKey = `${info.kind}:${info.label}`;
-        if (!seenKinds.has(dedupeKey)) {
-            seenKinds.add(dedupeKey);
-            uniqueBadges.push(info);
-        }
+export function mountLoreSensePanel(host, controller) {
+    const root = node('section', null, 'ls-app ls-panel');
+    root.innerHTML = `
+        <header class="ls-row">
+          <strong><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M14 7Q8 3 2 5v17q6-2 12 2 6-4 12-2V5q-6-2-12 2v17M6 10l4 1m-4 3 4 1m8-4 4-1m-4 5 4-1"/></svg>LoreSense</strong>
+          <label class="ls-switch"><span></span><input type="checkbox" data-key="enabled" aria-label="启用 LoreSense"></label>
+        </header>
+        <nav aria-label="世界书"><button type="button">试查</button><button type="button">书架</button><button type="button">设置</button></nav>
+        <div role="alert" class="ls-warn"></div>
+        <section data-page>
+          <div class="ls-row"><button type="button" data-books></button><button type="button" data-mode></button></div>
+          <label><input type="checkbox" data-hold> 本聊天持续复用</label>
+          <p class="ls-muted" data-hold-note></p>
+          <textarea rows="3" data-query aria-label="试查文本" placeholder="输入下一句，或留空使用当前对话"></textarea>
+          <div class="ls-row"><span class="ls-muted" data-tip></span><button type="button" class="ls-primary" data-run>试查</button></div>
+          <div data-results aria-live="polite"></div>
+        </section>
+        <section data-page hidden>
+          <div class="ls-row ls-tools"></div>
+          <input type="search" data-filter placeholder="搜索书名、关键词或正文" aria-label="搜索书架">
+          <div data-shelf></div>
+          <div data-edit></div>
+          <div data-muted></div>
+        </section>
+        <section data-page hidden>
+          <label>检索方式<select data-key="mode">
+            <option value="local">仅本地</option><option value="auto">自动选择已配置的服务</option>
+            <option value="decision">Decision 优先</option><option value="llm">语言模型优先</option>
+            <option value="rerank">重排优先</option>
+          </select></label>
+          <p data-network class="ls-muted">在线检索会发送近期对话、场景注记和条目扫描卡。开启角色语境后还会标出本轮回复角色名。失败时可转用其他已配置服务，最后回到本地。</p>
+          <label data-precision><input type="checkbox" data-key="precision"> 接管原生普通绿灯</label>
+          <p class="ls-muted" data-precision>默认仅补充。接管后，未推荐的普通绿灯将跳过本轮扫描。常驻、时效和特殊规则仍由酒馆处理。</p>
+          <label><input type="checkbox" data-key="reduceNoise"> 减少共用关键词和密集关联误触</label>
+          <label><input type="checkbox" data-key="roleContext"> 结合本轮回复角色检索</label>
+          <p class="ls-muted">闲聊也会参考角色的说话方式和近期互动。旁白卡或多人共用一张卡时可关闭。</p>
+          <label><input type="checkbox" data-key="competeSimilar"> 同名章节得分和顺序相同时，优先放入更贴合对话的章节</label>
+          <div class="ls-grid">
+            <label>扫描消息数<input type="number" min="1" data-key="scanDepth"></label>
+            <label>关联扩展<select data-key="maxHops"><option value="0">关闭</option><option value="1">一层</option><option value="2">两层</option></select></label>
+            <label>本地书字数上限<input type="number" min="0" data-key="maxTotalChars"></label>
+            <label>本地书注入深度<input type="number" min="0" data-key="depth"></label>
+          </div>
+          <p class="ls-muted">字数上限填 0 表示不限。原生书沿用酒馆的预算和位置。</p>
+          <details><summary>别名</summary>
+            <label>每行一组，第一项为标题或关键词<textarea data-aliases rows="3" placeholder="赤铜怀表 | 老铜表 | 怀中钟"></textarea></label>
+          </details>
+          <details><summary>在线检索</summary>
+            <p class="ls-muted">密钥随酒馆设置保存。仅填写你信任的服务。多把 Decision 密钥用空格或逗号分隔。</p>
+            <div data-api></div>
+            <div class="ls-grid">
+              <label>触发阈值<input data-key="decisionThreshold" type="number" min="0" max="1" step="0.01"></label>
+              <label>超时（毫秒）<input data-key="timeoutMs" type="number" min="0"></label>
+            </div>
+            <label><input type="checkbox" data-key="crossfire"> 二阶段原文确认</label>
+            <p class="ls-muted">默认只用 Skill 初筛。手动打开后，约 0.4 分以上的候选再读取原文确认。没有 Skill 的条目始终直接读取正文。</p>
+          </details>
+          <details><summary>检索摘要 · Skill</summary>
+            <label><input type="checkbox" data-key="compactSkill"> Decision 使用自然语言摘要</label>
+            <p class="ls-muted">只发送 Skill 里的自然语言摘要，不发送触发条件、实体列表或排除条件。</p>
+            <p class="ls-muted">手动调用上方语言模型，发送已选书中待处理的条目正文，可能产生费用。摘要仅用于检索。</p>
+            <div class="ls-row"><button data-build type="button">生成缺失摘要</button><span data-progress></span></div>
+          </details>
+          <details><summary>备份与恢复</summary>
+            <p class="ls-muted">包含本地书及所有聊天的运行记录，也可能包含旧版角色记忆。请妥善保管。</p>
+            <div class="ls-row" data-backup></div>
+          </details>
+        </section>`;
+    host.replaceChildren(root);
+    const $ = selector => root.querySelector(selector);
+    const all = selector => [...root.querySelectorAll(selector)];
+    const alert = $('[role=alert]');
+    const results = $('[data-results]');
+    let epoch = 0;
+    let snapshot;
+    let build;
+    const act = fn => async (...args) => {
+        alert.textContent = '';
+        try { await fn(...args); } catch (error) { alert.textContent = error.message; }
+    };
+    function show(i) {
+        all('nav button').forEach((b, j) => b.setAttribute('aria-pressed', i === j));
+        all('[data-page]').forEach((p, j) => p.hidden = j !== i);
+        alert.textContent = '';
     }
-
-    const scorePills = [];
-    if (hit.scores) {
-        if (typeof hit.scores.rel === 'number') {
-            scorePills.push(el('span', { className: 'loresense-score-pill' }, ['相关 ', el('strong', { text: fmtScore(hit.scores.rel) })]));
-        }
-        if (typeof hit.scores.vibe === 'number') {
-            scorePills.push(el('span', { className: 'loresense-score-pill' }, ['氛围 ', el('strong', { text: fmtScore(hit.scores.vibe) })]));
-        }
-        if (typeof hit.scores.need === 'number') {
-            scorePills.push(el('span', { className: 'loresense-score-pill' }, ['必要 ', el('strong', { text: fmtScore(hit.scores.need) })]));
-        }
-    } else if (typeof hit.score === 'number') {
-        scorePills.push(el('span', { className: 'loresense-score-pill' }, ['分值 ', el('strong', { text: fmtScore(hit.score) })]));
+    all('nav button').forEach((b, i) => b.onclick = () => show(i));
+    $('[data-books]').onclick = () => show(1);
+    $('[data-mode]').onclick = () => show(2);
+    const hold = $('[data-hold]');
+    function syncHold(enabled, ready) {
+        hold.checked = !!enabled;
+        $('[data-hold-note]').textContent = !enabled ? '开启后沿用最近一次正式检索，试查不受影响。'
+            : (ready ? '持续复用中，关闭后下轮重新检索。' : '下一次正式检索后开始复用。') +
+                '已修改或移除的条目会跳过。';
     }
-    const chars = hit.entry?.chars ?? hit.entry?.content?.length ?? 0;
-    if (chars > 0) {
-        scorePills.push(el('span', { className: 'loresense-score-pill' }, [`${chars} 字`]));
-    }
+    hold.onchange = act(async () => {
+        const enabled = hold.checked;
+        hold.disabled = true;
+        try { await controller.onHoldReuse(enabled); }
+        catch (err) { hold.checked = !enabled; throw err; }
+        finally { hold.disabled = false; }
+    });
+    show(0);
 
-    return el('div', { className: 'loresense-hit-item', dataset: { blocked: isMuted ? 'true' : 'false' } }, [
-        el('div', { className: 'loresense-hit-top' }, [
-            el('div', { className: 'loresense-hit-title-wrap' }, [
-                el('div', { className: 'loresense-hit-title', text: hit.title || hit.entry?.title || id }),
-                el('div', { className: 'loresense-badges' }, [
-                    ...uniqueBadges.map((b) => el('span', { className: 'loresense-badge', dataset: { kind: b.kind }, text: b.label })),
-                    isMuted ? el('span', { className: 'loresense-badge', dataset: { kind: 'blocked' }, text: '已屏蔽' }) : null,
-                ]),
-            ]),
-            typeof onToggleMute === 'function'
-                ? el('button', {
-                    type: 'button',
-                    className: `loresense-btn loresense-btn-xs ${isMuted ? '' : 'loresense-btn-danger'}`,
-                    text: isMuted ? '取消屏蔽' : '本轮屏蔽',
-                    onClick: (e) => {
-                        e.stopPropagation();
-                        onToggleMute(id, !isMuted);
-                    },
-                })
-                : null,
-        ]),
-        scorePills.length ? el('div', { className: 'loresense-scores' }, scorePills) : null,
-        hit.reason ? el('div', { className: 'loresense-hit-reason', text: hit.reason }) : null,
-    ]);
-}
-
-/**
- * Mount the single-line Live Status Capsule + expandable Hit Review Drawer.
- */
-export function mountStatusCapsule(hostEl, controller) {
-    const root = el('div', { className: 'loresense-capsule-root' });
-    const wrap = el('div', { className: 'loresense-capsule-wrap' });
-    const dot = el('span', { className: 'loresense-dot', dataset: { state: 'idle' } });
-    const label = el('span', { className: 'loresense-capsule-text', text: 'LoreSense · 就绪，发送对话后显示命中状态' });
-    const caret = el('span', { className: 'loresense-capsule-caret', text: '▾' });
-    const drawer = el('div', { className: 'loresense-drawer', hidden: true });
-
-    let expanded = false;
-    let searchingTimer = null;
-    let searchingStart = 0;
-
-    const bar = el('button', {
-        type: 'button',
-        className: 'loresense-capsule-bar',
-        'aria-expanded': 'false',
-        onClick: () => {
-            expanded = !expanded;
-            bar.setAttribute('aria-expanded', String(expanded));
-            drawer.hidden = !expanded;
-        },
-    }, [
-        el('span', { className: 'loresense-capsule-left' }, [dot, label]),
-        caret,
-    ]);
-
-    wrap.appendChild(bar);
-    wrap.appendChild(drawer);
-    root.appendChild(wrap);
-    hostEl.appendChild(root);
-
-    function stopTimer() {
-        if (searchingTimer) {
-            clearInterval(searchingTimer);
-            searchingTimer = null;
+    for (const [key, name] of [['decision', 'Decision'], ['rerank', '重排'], ['llm', '语言模型']]) {
+        const box = fold(name);
+        for (const [suffix, label] of [['Base', '接口地址'], ['Model', '模型'], ['Key', '密钥']]) {
+            const field = node('label', label);
+            const input = node('input');
+            input.type = suffix === 'Key' ? 'password' : 'text';
+            input.autocomplete = 'off';
+            input.dataset.key = key + suffix;
+            field.append(input);
+            box.append(field);
         }
+        $('[data-api]').append(box);
     }
-
-    function update(snapshot = {}) {
-        stopTimer();
-        const state = snapshot.state || 'idle';
-        dot.dataset.state = state;
-
-        if (state === 'paused') {
-            label.textContent = 'LoreSense · 已暂停';
-            drawer.replaceChildren(el('div', { className: 'loresense-drawer-empty', text: '插件已暂停，开启后自动感知语义。' }));
+    for (const input of all('[data-key]')) input.onchange = act(async () => {
+        if (!input.reportValidity()) return;
+        if (input.type === 'number' && !input.value) {
+            input.value = snapshot.config[input.dataset.key];
             return;
         }
-
-        if (state === 'searching') {
-            searchingStart = Date.now();
-            const tick = () => {
-                const sec = ((Date.now() - searchingStart) / 1000).toFixed(1);
-                label.textContent = `LoreSense 语义感知中… ${sec}s`;
-            };
-            tick();
-            searchingTimer = setInterval(tick, 100);
-            return;
-        }
-
-        if (state === 'error') {
-            label.textContent = `LoreSense · ${snapshot.error || '检索异常，已降级'}`;
-            return;
-        }
-
-        const hits = Array.isArray(snapshot.selected) ? snapshot.selected : [];
-        const dropped = Array.isArray(snapshot.dropped) ? snapshot.dropped : [];
-        const mutedIds = new Set(Array.isArray(snapshot.mutedIds) ? snapshot.mutedIds.map(String) : []);
-        const engineName = ENGINE_LABELS[snapshot.modeUsed] || snapshot.modeUsed || 'Local';
-        const reusedTag = snapshot.reused ? ' · Swipe缓存' : '';
-
-        label.textContent = hits.length > 0
-            ? `LoreSense · 命中 ${hits.length} 条 (${fmtSec(snapshot.tookMs)} · ${engineName}${reusedTag})`
-            : `LoreSense · 本轮未触发新条目 (${fmtSec(snapshot.tookMs)} · ${engineName})`;
-
-        const nodes = [];
-        const trace = snapshot.trace || null;
-        if (trace) {
-            const bits = [];
-            if (Number.isFinite(trace.activeGreenEntries)) bits.push(`扫描 ${trace.activeGreenEntries} 条`);
-            if (trace.skillMetaCount > 0) bits.push(`Skill ${trace.skillMetaCount}/${trace.activeGreenEntries}`);
-            if (trace.skippedExternalCount > 0) bits.push(`跳过外部索引 ${trace.skippedExternalCount} 条`);
-            if (bits.length) nodes.push(el('div', { className: 'loresense-hint', text: bits.join(' · ') }));
-            if (trace.fallbackNote) nodes.push(el('div', { className: 'loresense-toast', dataset: { tone: 'error' }, text: trace.fallbackNote }));
-        }
-
-        if (hits.length === 0) {
-            nodes.push(el('div', { className: 'loresense-drawer-empty', text: snapshot.reason || '当前对话未触发绿灯世界书。' }));
-        } else {
-            for (const hit of hits) {
-                nodes.push(renderHitCard(hit, {
-                    mutedIds,
-                    onToggleMute: (id, shouldMute) => controller?.onToggleMute?.(id, shouldMute),
-                }));
-            }
-        }
-
-        if (dropped.length > 0) {
-            const vetoCount = dropped.filter((d) => String(d.reason || '').includes('氛围')).length;
-            const summaryText = vetoCount > 0
-                ? `查看未入选/拦截条目 (${dropped.length}，含防出戏 ${vetoCount} 条)`
-                : `查看未入选/拦截条目 (${dropped.length})`;
-            const droppedDetails = el('details', { className: 'loresense-dropped-details' }, [
-                el('summary', { className: 'loresense-hint', text: summaryText }),
-                ...dropped.slice(0, 20).map((d) => renderHitCard(d, { mutedIds: new Set() })),
-            ]);
-            nodes.push(droppedDetails);
-        }
-
-        drawer.replaceChildren(...nodes);
-    }
-
-    return {
-        root,
-        update,
-        setExpanded(v) {
-            expanded = Boolean(v);
-            bar.setAttribute('aria-expanded', String(expanded));
-            drawer.hidden = !expanded;
-        },
-        destroy() {
-            stopTimer();
-            root.remove();
-        },
-    };
-}
-
-/**
- * Mount the full LoreSense settings & live sandbox panel (4 core controls + collapsible Advanced drawer).
- */
-export function mountLoreSensePanel(container, controller) {
-    const root = el('div', { className: 'loresense-root' });
-    const panel = el('div', { className: 'loresense-panel' });
-    root.appendChild(panel);
-    container.replaceChildren(root);
-
-    let toastTimer = null;
-    const toastBox = el('div', { className: 'loresense-toast', hidden: true });
-    function showToast(msg, tone = 'info') {
-        if (toastTimer) clearTimeout(toastTimer);
-        toastBox.textContent = msg;
-        toastBox.dataset.tone = tone;
-        toastBox.hidden = false;
-        toastTimer = setTimeout(() => { toastBox.hidden = true; }, 3500);
-    }
-
-    // 1. Header + Master Switch + Engine Badge
-    const engineBadge = el('span', { className: 'loresense-engine-badge', text: '纯本地' });
-    const enabledInput = el('input', { type: 'checkbox' });
-    const headerCard = el('div', { className: 'loresense-card' }, [
-        el('div', { className: 'loresense-header' }, [
-            el('div', { className: 'loresense-brand' }, [
-                el('span', { className: 'loresense-brand-title', text: 'LoreSense 语义世界书' }),
-                engineBadge,
-            ]),
-            el('label', { className: 'loresense-switch-wrap' }, [
-                el('span', { className: 'loresense-switch-label', text: '启用' }),
-                el('span', { className: 'loresense-switch' }, [
-                    enabledInput,
-                    el('span', { className: 'loresense-switch-track' }),
-                ]),
-            ]),
-        ]),
-        el('div', { className: 'loresense-hint', text: '零向量、全量语义扫描、绝不截断单条正文。默认 Depth 3 注入以保护主模型 Prompt Cache。' }),
-    ]);
-
-    // 2. Managed Worldbooks Selector + Dropzone
-    const bookListEl = el('div', { className: 'loresense-book-list' });
-    const fileInput = el('input', { type: 'file', accept: '.json,application/json', hidden: true });
-    const dropzone = el('div', { className: 'loresense-dropzone' }, [
-        el('span', { className: 'loresense-dropzone-text', text: '拖入 ST worldbook.json 或 V2 角色卡' }),
-        el('div', { className: 'loresense-btn-row' }, [
-            el('button', { type: 'button', className: 'loresense-btn', text: '导入 JSON', onClick: () => fileInput.click() }),
-            el('button', {
-                type: 'button',
-                className: 'loresense-btn',
-                text: '加载演示世界书',
-                onClick: async () => {
-                    try {
-                        await controller.onLoadDemoBook?.();
-                        showToast('已加载「雾港编年史」12 条演示世界书');
-                    } catch (e) {
-                        showToast(`加载演示失败: ${e.message}`, 'error');
-                    }
-                },
-            }),
-        ]),
-        fileInput,
-    ]);
-
-    const handleFiles = async (files) => {
-        for (const f of Array.from(files || [])) {
-            try {
-                const text = await f.text();
-                await controller.onImportBookJson?.(text, f.name.replace(/\.json$/i, ''));
-                showToast(`已导入世界书：${f.name}`);
-            } catch (e) {
-                showToast(`导入失败: ${e.message}`, 'error');
-            }
-        }
-    };
-    fileInput.addEventListener('change', (e) => { handleFiles(e.target.files); fileInput.value = ''; });
-    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('loresense-dragover'); });
-    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('loresense-dragover'));
-    dropzone.addEventListener('drop', (e) => {
-        e.preventDefault();
-        dropzone.classList.remove('loresense-dragover');
-        handleFiles(e.dataTransfer?.files);
+        const value = input.type === 'checkbox' ? input.checked :
+            input.type === 'number' || input.dataset.key === 'maxHops' ? Number(input.value) : input.value.trim();
+        await controller.onUpdateConfig({ [input.dataset.key]: value });
     });
-
-    let skillAbort = null;
-    const buildSkillBtn = el('button', {
-        type: 'button',
-        className: 'loresense-btn loresense-btn-xs',
-        text: '建 Skill',
-        title: '用 LLM 为托管世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目）',
-        onClick: async () => {
-            if (skillAbort) {
-                skillAbort.abort();
-                return;
-            }
-            if (typeof controller.onBuildSkillMeta !== 'function') return;
-            const ctrl = new AbortController();
-            skillAbort = ctrl;
-            buildSkillBtn.textContent = '停止';
-            try {
-                const res = await controller.onBuildSkillMeta({
-                    signal: ctrl.signal,
-                    onProgress: (p) => {
-                        showToast(`正在构建「${p.bookName}」Skill ${p.done}/${p.total}（成功 ${p.built}）`);
-                    },
-                });
-                const covered = res.totalNative + res.totalCached + res.totalBuilt;
-                if (res.aborted) {
-                    showToast(`已停止 Skill 构建：新增 ${res.totalBuilt} 条（覆盖 ${covered}/${res.totalGreen}）`);
-                } else if (res.totalBuilt === 0 && res.totalFailed === 0) {
-                    showToast(`托管世界书均已有 Skill 元数据（覆盖 ${covered}/${res.totalGreen}）`);
-                } else {
-                    showToast(`Skill 构建完成：新增 ${res.totalBuilt} 条${res.totalFailed ? `，失败 ${res.totalFailed} 条` : ''}（覆盖 ${covered}/${res.totalGreen}）`);
-                }
-            } catch (e) {
-                showToast(`Skill 构建失败: ${e.message}`, 'error');
-            } finally {
-                skillAbort = null;
-                buildSkillBtn.textContent = '建 Skill';
-            }
-        },
-    });
-
-    const booksCard = el('div', { className: 'loresense-card' }, [
-        el('div', { className: 'loresense-section-head' }, [
-            el('span', { className: 'loresense-section-title', text: '托管的世界书' }),
-            buildSkillBtn,
-        ]),
-        bookListEl,
-        dropzone,
-    ]);
-
-    // 3. Drive Mode Segmented Selector + Optional 1-shot LLM Intent Toggle
-    const modeButtons = new Map();
-    const segmented = el('div', { className: 'loresense-segmented' }, DRIVE_MODES.map((m) => {
-        const btn = el('button', {
-            type: 'button',
-            className: 'loresense-seg-btn',
-            'aria-pressed': 'false',
-            text: m.label,
-            onClick: () => controller.onUpdateConfig?.({ mode: m.value }),
-        });
-        modeButtons.set(m.value, btn);
-        return btn;
-    }));
-
-    const modeCard = el('div', { className: 'loresense-card' }, [
-        el('div', { className: 'loresense-section-head' }, [
-            el('span', { className: 'loresense-section-title', text: '驱动模式' }),
-            el('span', { className: 'loresense-hint', text: '自动优先全量 Decision；未配置 API 时退化纯本地' }),
-        ]),
-        segmented,
-    ]);
-
-    // 4. Safety Char Ceiling Pills (never hard-pinches context)
-    const capButtons = new Map();
-    const capPills = el('div', { className: 'loresense-pills' }, CHAR_CAP_TIERS.map((tier) => {
-        const btn = el('button', {
-            type: 'button',
-            className: 'loresense-pill-btn',
-            'aria-pressed': 'false',
-            text: tier.label,
-            onClick: () => controller.onUpdateConfig?.({ maxTotalChars: tier.value }),
-        });
-        capButtons.set(tier.value, btn);
-        return btn;
-    }));
-
-    const budgetCard = el('div', { className: 'loresense-card' }, [
-        el('div', { className: 'loresense-section-head' }, [
-            el('span', { className: 'loresense-section-title', text: '安全字数天花板' }),
-            el('span', { className: 'loresense-hint', text: '过线即整条原文放行，绝不截断单条' }),
-        ]),
-        capPills,
-    ]);
-
-    // Built-in 1-sentence Live Sandbox Tester
-    const testInput = el('input', {
-        type: 'text',
-        className: 'loresense-input',
-        placeholder: '试跑一句不含关键词的话，如：她攥紧发凉的左手腕，隐约觉得契约在收紧…',
-    });
-    const testOutput = el('div', { className: 'loresense-test-output' });
-    const testBtn = el('button', { type: 'submit', className: 'loresense-btn loresense-btn-primary', text: '试跑' });
-    const testForm = el('form', {
-        className: 'loresense-test-form',
-        onSubmit: async (e) => {
-            e.preventDefault();
-            const q = testInput.value.trim();
-            if (!q) return;
-            testBtn.disabled = true;
-            try {
-                const res = await controller.onRunSandboxTest?.(q);
-                if (res) {
-                    const cards = (res.selected || []).map((h) => renderHitCard(h, { mutedIds: new Set() }));
-                    testOutput.replaceChildren(
-                        el('div', { className: 'loresense-hint', text: `试跑结果：命中 ${cards.length} 条 · ${fmtSec(res.tookMs)} · ${ENGINE_LABELS[res.modeUsed] || res.modeUsed}` }),
-                        ...(cards.length ? cards : [el('div', { className: 'loresense-drawer-empty', text: '未命中任何绿灯条目' })])
-                    );
-                }
-            } catch (err) {
-                showToast(`试跑失败: ${err.message}`, 'error');
-            } finally {
-                testBtn.disabled = false;
-            }
-        },
-    }, [testInput, testBtn]);
-
-    const sandboxCard = el('div', { className: 'loresense-card' }, [
-        el('div', { className: 'loresense-section-head' }, [
-            el('span', { className: 'loresense-section-title', text: '实时试跑沙盒' }),
-        ]),
-        testForm,
-        testOutput,
-    ]);
-
-    // Collapsible Advanced Settings Drawer
-    const makeField = (labelText, inputType, placeholder, key, isNum = false) => {
-        const input = el('input', {
-            type: inputType,
-            className: 'loresense-input',
-            placeholder,
-            onChange: () => {
-                const raw = input.value.trim();
-                if (isNum) {
-                    if (raw === '') {
-                        controller.onUpdateConfig?.({ [key]: undefined });
-                        return;
-                    }
-                    const n = Number(raw);
-                    if (!Number.isFinite(n)) return;
-                    controller.onUpdateConfig?.({ [key]: n });
-                } else {
-                    controller.onUpdateConfig?.({ [key]: raw });
-                }
-            },
-        });
-        return { wrap: el('div', { className: 'loresense-field' }, [el('label', { text: labelText }), input]), input };
-    };
-
-    const fDecBase = makeField('Decision Base URL', 'text', '留空默认 Gemini / 填 SystemOne 地址', 'decisionBase');
-    const fDecKeyInput = el('textarea', {
-        rows: 2,
-        className: 'loresense-input',
-        placeholder: '支持多 Key（换行或逗号分隔）自动轮询与 429 切换',
-        onChange: () => controller.onUpdateConfig?.({ decisionKey: fDecKeyInput.value.trim() }),
-    });
-    const fDecKey = {
-        wrap: el('div', { className: 'loresense-field' }, [el('label', { text: 'Decision API Key(s)' }), fDecKeyInput]),
-        input: fDecKeyInput,
-    };
-    const fDecModel = makeField('Decision Model', 'text', 'gemini-decision-1 或 subq-snap-1.3', 'decisionModel');
-
-    const fLlmBase = makeField('旁路 LLM Base URL', 'text', 'https://api.openai.com/v1', 'llmBase');
-    const fLlmKey = makeField('旁路 LLM API Key', 'password', 'sk-...', 'llmKey');
-    const fLlmModel = makeField('旁路 LLM Model', 'text', '留空或填模型名', 'llmModel');
-    const fMaxTokens = makeField('max_tokens（留空沿用原生上限）', 'number', '留空默认不传', 'maxTokens');
-    const fTemperature = makeField('temperature（留空沿用模型默认）', 'number', '留空默认不传', 'temperature');
-    fTemperature.input.step = '0.1';
-    const fReasoning = makeField('reasoning_effort（可选）', 'text', '留空默认 / low / medium / high', 'reasoningEffort');
-
-    const makeLimitField = (labelText, placeholder, limitKey) => {
-        const input = el('input', {
-            type: 'number',
-            min: '0',
-            className: 'loresense-input',
-            placeholder,
-            onChange: () => {
-                const raw = input.value.trim();
-                const cur = { ...(lastConfig?.retrievalLimits || {}) };
-                if (raw === '') {
-                    delete cur[limitKey];
-                } else {
-                    const n = Number(raw);
-                    if (!Number.isFinite(n) || n < 0) return;
-                    cur[limitKey] = Math.floor(n);
-                }
-                controller.onUpdateConfig?.({ retrievalLimits: cur });
-            },
-        });
-        return { wrap: el('div', { className: 'loresense-field' }, [el('label', { text: labelText }), input]), input };
-    };
-    let lastConfig = {};
-    const fScanCardMax = makeLimitField('扫描摘要字数上限（默认 2000，0=不限）', '2000', 'scanCardMaxChars');
-
-    const fDepth = makeField('注入深度 @D（保 Prompt Cache）', 'number', '3', 'depth', true);
-    const fTimeout = makeField('超时熔断 (ms, 0=不限)', 'number', '0', 'timeoutMs', true);
-    const fDecisionThreshold = makeField('触发阈值 (推荐 0.55~0.60)', 'number', '0.55', 'decisionThreshold', true);
-    fDecisionThreshold.input.step = '0.05';
-    fDecisionThreshold.input.min = '0';
-    fDecisionThreshold.input.max = '1';
-    const fCrossfireInput = el('input', {
-        type: 'checkbox',
-        checked: true,
-        onChange: () => controller.onUpdateConfig?.({ crossfire: fCrossfireInput.checked }),
-    });
-    const fCrossfireWrap = el('label', {
-        className: 'loresense-hint',
-        style: 'display:flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer;',
-        title: '条目超过单批（16条）时，将初筛高分候选汇合进同一批再打一次分，显著减少误触',
-    }, [fCrossfireInput, el('span', { text: '二阶段同场交火精筛（推荐开启）' })]);
-    const fVibe = makeField('防出戏阈值 (vibe)', 'number', '0.25', 'vibeFloor', true);
-    fVibe.input.step = '0.05';
-    fVibe.input.min = '0';
-    fVibe.input.max = '1';
-
-    const snapImportInput = el('input', { type: 'file', accept: '.json', hidden: true });
-    snapImportInput.addEventListener('change', async (e) => {
-        const f = e.target.files?.[0];
-        if (!f) return;
+    $('[data-aliases]').onchange = act(e => controller.onUpdateConfig({ aliases: e.target.value.split('\n')
+        .map(line => line.split('|').map(s => s.trim()).filter(Boolean)).filter(row => row.length > 1) }));
+    const run = $('[data-run]');
+    run.onclick = act(async () => {
+        const ticket = ++epoch;
+        run.disabled = true;
+        run.textContent = '检索中…';
+        results.replaceChildren();
         try {
-            const res = await controller.onImportSnapshot?.(await f.text());
-            showToast(`已恢复快照：${res?.importedBooks ?? 0} 本世界书`);
-        } catch (err) {
-            showToast(`恢复失败: ${err.message}`, 'error');
+            const res = await controller.onRunSandboxTest($('[data-query]').value);
+            if (ticket === epoch) listHits(results, res, act((id, mute) => controller.onToggleMute(id, mute)));
+        } finally {
+            run.disabled = false;
+            run.textContent = '试查';
         }
-        snapImportInput.value = '';
     });
-
-    const advancedDetails = el('details', { className: 'loresense-details' }, [
-        el('summary', { className: 'loresense-details-summary' }, [
-            el('span', { text: '高级配置（API / 深度 / 熔断 / 备份）' }),
-            el('span', { className: 'loresense-details-chevron', text: '▸' }),
-        ]),
-        el('div', { className: 'loresense-details-body' }, [
-            el('div', { className: 'loresense-field-group' }, [
-                el('div', { className: 'loresense-field-group-title', text: 'Decision 多维门控 API' }),
-                fDecBase.wrap,
-                el('div', { className: 'loresense-grid-2' }, [fDecKey.wrap, fDecModel.wrap]),
-            ]),
-            el('div', { className: 'loresense-field-group' }, [
-                el('div', { className: 'loresense-field-group-title', text: '旁路 LLM（用于一次性增量「建 Skill」，可选）' }),
-                fLlmBase.wrap,
-                el('div', { className: 'loresense-grid-2' }, [fLlmKey.wrap, fLlmModel.wrap]),
-                el('div', { className: 'loresense-grid-3' }, [fMaxTokens.wrap, fTemperature.wrap, fReasoning.wrap]),
-            ]),
-            el('div', { className: 'loresense-field-group' }, [
-                el('div', { className: 'loresense-field-group-title', text: '注入与门控阈值（字数填 0 表示不限制，原样透传）' }),
-                el('div', { className: 'loresense-grid-2' }, [fDecisionThreshold.wrap, fVibe.wrap]),
-                el('div', { className: 'loresense-grid-3' }, [fDepth.wrap, fTimeout.wrap, fScanCardMax.wrap]),
-                fCrossfireWrap,
-                el('div', { className: 'loresense-hint', text: '默认 Depth 3 注入在对话尾部附近，避免污染 System Prompt 头部导致主模型 Prompt Cache 失效。' }),
-            ]),
-            el('div', { className: 'loresense-btn-row' }, [
-                el('button', {
-                    type: 'button',
-                    className: 'loresense-btn',
-                    text: '导出配置与书库快照',
-                    onClick: async () => {
-                        try {
-                            await controller.onExportSnapshot?.();
-                            showToast('已导出快照 JSON');
-                        } catch (err) {
-                            showToast(`导出失败: ${err.message}`, 'error');
-                        }
-                    },
-                }),
-                el('button', {
-                    type: 'button',
-                    className: 'loresense-btn',
-                    text: '导入快照',
-                    onClick: () => snapImportInput.click(),
-                }),
-                snapImportInput,
-            ]),
-        ]),
-    ]);
-
-    enabledInput.addEventListener('change', () => controller.onUpdateConfig?.({ enabled: enabledInput.checked }));
-
-    panel.append(headerCard, toastBox, booksCard, modeCard, budgetCard, sandboxCard, advancedDetails);
-
-    function sync(state = {}) {
-        const cfg = state.config || {};
-        lastConfig = cfg;
-        enabledInput.checked = Boolean(cfg.enabled);
-
-        const engKey = detectEngineKey(cfg);
-        engineBadge.dataset.engine = engKey;
-        engineBadge.textContent = ENGINE_LABELS[engKey] || engKey;
-
-        const modeVal = cfg.mode || 'auto';
-        for (const [v, btn] of modeButtons.entries()) {
-            btn.setAttribute('aria-pressed', String(v === modeVal));
+    $('[data-query]').oninput = () => { epoch++; results.replaceChildren(); };
+    $('[data-query]').onkeydown = e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') run.click(); };
+    $('[data-build]').onclick = act(async e => {
+        if (build) return build.abort();
+        build = new AbortController();
+        const progress = $('[data-progress]');
+        const target = e.currentTarget;
+        target.textContent = '取消';
+        try {
+            const result = await controller.onBuildSkillMeta({ signal: build.signal,
+                onProgress: p => progress.textContent = p.bookName + ' ' + p.done + '/' + p.total });
+            progress.textContent = '新增 ' + result.totalBuilt + ' · 已有 ' +
+                (result.totalNative + result.totalCached) + ' · 失败 ' + result.totalFailed;
+        } finally {
+            build = null;
+            target.textContent = '生成缺失摘要';
         }
-        const capVal = Number(cfg.maxTotalChars ?? 0);
-        for (const [v, btn] of capButtons.entries()) {
-            btn.setAttribute('aria-pressed', String(v === capVal));
-        }
-
-        fDecBase.input.value = cfg.decisionBase || '';
-        fDecKey.input.value = cfg.decisionKey || '';
-        fDecModel.input.value = cfg.decisionModel || '';
-        fLlmBase.input.value = cfg.llmBase || '';
-        fLlmKey.input.value = cfg.llmKey || '';
-        fLlmModel.input.value = cfg.llmModel || '';
-        fMaxTokens.input.value = cfg.maxTokens ?? '';
-        fTemperature.input.value = cfg.temperature ?? '';
-        fReasoning.input.value = cfg.reasoningEffort ?? '';
-        const lim = cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {};
-        fScanCardMax.input.value = lim.scanCardMaxChars ?? '';
-        fDepth.input.value = String(cfg.depth ?? 3);
-        fTimeout.input.value = String(cfg.timeoutMs ?? 0);
-        fDecisionThreshold.input.value = String(cfg.decisionThreshold ?? 0.55);
-        fCrossfireInput.checked = cfg.crossfire !== false;
-        fVibe.input.value = String(cfg.vibeFloor ?? 0.25);
-
-        // Render worldbook chips
-        const books = Array.isArray(state.books) ? state.books : [];
-        const enabledIds = new Set(Array.isArray(cfg.enabledBookIds) ? cfg.enabledBookIds : []);
-        if (books.length === 0) {
-            bookListEl.replaceChildren(el('div', { className: 'loresense-hint', text: '尚未检测到世界书，可点击下方加载演示世界书或拖入 JSON。' }));
-        } else {
-            bookListEl.replaceChildren(...books.map((b) => {
-                const active = enabledIds.has(b.bookId);
-                const cb = el('input', {
-                    type: 'checkbox',
-                    checked: active,
-                    onChange: () => controller.onToggleBook?.(b.bookId, cb.checked),
-                });
-                return el('label', { className: 'loresense-book-chip', dataset: { active: String(active) } }, [
-                    cb,
-                    el('span', { className: 'loresense-book-name', text: b.bookName || b.bookId }),
-                    el('span', { className: 'loresense-book-tag', text: b.source === 'st' ? `ST · ${b.count}条` : `${b.count}条` }),
-                    b.source !== 'st'
-                        ? el('button', {
-                            type: 'button',
-                            className: 'loresense-book-del',
-                            title: '删除本地导入世界书',
-                            text: '×',
-                            onClick: (e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                controller.onDeleteBook?.(b.bookId);
-                            },
-                        })
-                        : null,
-                ]);
-            }));
-        }
+    });
+    function upload(label, handle) {
+        const input = node('input');
+        input.type = 'file';
+        input.accept = '.json,application/json';
+        input.onchange = act(async () => {
+            const file = input.files?.[0];
+            if (file) await handle(await file.text(), file.name.replace(/\.json$/i, ''));
+            input.value = '';
+        });
+        return button(label, () => input.click());
+    }
+    $('[data-backup]').append(button('导出快照', act(() => controller.onExportSnapshot())),
+        upload('恢复快照', text => {
+            if (confirm('将覆盖同名本地书和对应的聊天记录，继续恢复？')) return controller.onImportSnapshot(text);
+        }));
+    const shelf = $('[data-shelf]');
+    const editor = $('[data-edit]');
+    const filter = $('[data-filter]');
+    function edit(book, entry) {
+        editor.innerHTML = `
+        <label>书名<input data-name></label>
+        <label>条目标题<input data-title></label>
+        <label>主关键词（用竖线隔开）<input data-keys></label>
+        <label>正文<textarea data-content rows="6" required></textarea></label>
+        <div class="ls-row"><label><input type="checkbox" data-pin> 常驻</label>
+        <label><input type="checkbox" data-off> 禁用</label></div>
+        <details><summary>触发条件</summary>
+          <label>副关键词（用竖线隔开）<input data-secondary></label>
+          <label>匹配条件<select data-logic>
+            <option value="-1">忽略副关键词</option>
+            <option value="0">至少命中一个</option>
+            <option value="3">必须全部命中</option>
+            <option value="2">命中任意一个就排除</option>
+            <option value="1">全部命中才排除</option>
+          </select></label>
+          <label><input type="checkbox" data-strict> 此条仅通过关键词触发</label>
+          <label>插入顺序<input type="number" data-order></label>
+        </details>
+        <div class="ls-row" data-actions></div>`;
+        const name = $('[data-name]');
+        name.value = book?.bookName || '';
+        name.readOnly = !!book;
+        $('[data-title]').value = entry?.title || '';
+        $('[data-keys]').value = entry?.keys.join(' | ') || '';
+        $('[data-content]').value = entry?.content || '';
+        $('[data-secondary]').value = entry?.secondaryKeys.join(' | ') || '';
+        $('[data-logic]').value = entry?.selective ? entry.selectiveLogic : -1;
+        $('[data-secondary]').oninput = () => {
+            if ($('[data-logic]').value === '-1') $('[data-logic]').value = 0;
+        };
+        $('[data-order]').value = entry?.order ?? 100;
+        $('[data-strict]').checked = !!entry?.stPassthrough?.extensions?.loresense?.keywordOnly;
+        $('[data-pin]').checked = !!entry?.constant;
+        $('[data-off]').checked = !!entry?.disabled;
+        const raw = book ? exportWorldbookJson(book) : { entries: {} };
+        let uid = entry?.uid ?? 0;
+        if (!entry) while (Object.hasOwn(raw.entries, uid)) uid++;
+        const actions = $('[data-actions]');
+        const close = () => { editor.replaceChildren(); shelf.hidden = filter.hidden = false; };
+        const save = async () => {
+            await controller.onSaveLocalBook(name.value.trim(), raw, book?.bookId);
+            close();
+        };
+        actions.append(button('取消', close));
+        if (entry) actions.append(button('删除条目', act(async () => {
+            if (!confirm('删除「' + entry.title + '」？')) return;
+            delete raw.entries[uid];
+            await save();
+        })));
+        actions.append(button('保存', act(async () => {
+            if (!name.value.trim() || !$('[data-content]').value.trim()) throw new Error('请填写书名和正文');
+            const title = $('[data-title]').value.trim();
+            const old = raw.entries[uid] || {};
+            const keyText = $('[data-keys]').value;
+            const keys = keyText === entry?.keys.join(' | ') ? entry.keys : keyText.split('|').map(k => k.trim()).filter(Boolean);
+            const comment = entry && title === entry.title ? old.comment :
+                [title, ...(old.comment?.match(/<!--\s*ACU_[\s\S]*?-->/gi) || [])].join('\n');
+            const secondary = $('[data-secondary]').value;
+            const keysecondary = secondary === entry?.secondaryKeys.join(' | ') ? entry.secondaryKeys
+                : secondary.split('|').map(k => k.trim()).filter(Boolean);
+            const logic = Number($('[data-logic]').value);
+            const strict = $('[data-strict]').checked;
+            if (strict || old.extensions?.loresense?.keywordOnly) {
+                old.extensions = { ...old.extensions, loresense: { ...old.extensions?.loresense, keywordOnly: strict } };
+            }
+            raw.entries[uid] = { ...old, uid: old.uid ?? uid, comment, key: keys, keysecondary,
+                selective: logic >= 0, selectiveLogic: logic < 0 ? old.selectiveLogic ?? 0 : logic,
+                order: Number($('[data-order]').value || 100),
+                content: $('[data-content]').value, constant: $('[data-pin]').checked,
+                disable: $('[data-off]').checked };
+            await save();
+        }), 'ls-primary'));
+        shelf.hidden = filter.hidden = true;
+        (book ? $('[data-title]') : name).focus();
     }
 
-    return { root, sync, showToast };
+    function download(book) {
+        const blob = new Blob([JSON.stringify(exportWorldbookJson(book), null, 2)], { type: 'application/json' });
+        const a = node('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = book.bookName + '.json';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+    $('.ls-tools').append(button('新建', () => edit()), upload('导入 JSON', (t, n) => controller.onImportBookJson(t, n)),
+        button('示例书', act(() => controller.onLoadDemoBook())), button('刷新', act(() => controller.onRefresh())));
+    function renderShelf() {
+        const { books, config, mutedIds } = snapshot;
+        const term = filter.value.trim().toLowerCase();
+        shelf.replaceChildren();
+        for (const b of books) {
+            const local = b.source === 'local';
+            const matches = !term || b.bookName.toLowerCase().includes(term) ? b.entries :
+                b.entries.filter(e => [e.title, ...e.keys, ...e.secondaryKeys, e.content].some(s => s.toLowerCase().includes(term)));
+            if (term && !matches.length) continue;
+            const row = node('div', null, 'ls-book');
+            const check = node('input');
+            check.type = 'checkbox';
+            check.checked = config.enabledBookIds.includes(b.bookId);
+            check.setAttribute('aria-label', '检索 ' + b.bookName);
+            check.onchange = act(() => controller.onToggleBook(b.bookId, check.checked));
+            const details = fold(b.bookName);
+            const skillCount = matches.filter(e => e.skillMeta).length;
+            details.firstChild.append(node('span', (local ? '本地' : '酒馆') + ' · ' + matches.length + ' 条' +
+                (skillCount ? ' · ' + skillCount + ' 条有摘要' : ''), 'ls-muted'));
+            const actions = node('div', null, 'ls-row');
+            if (local) actions.append(button('新增条目', () => edit(b)), button('导出 JSON', () => download(b)),
+                button('移除', act(() => {
+                    if (confirm('删除本地书「' + b.bookName + '」及其全部条目？')) return controller.onDeleteBook(b.bookId);
+                })));
+            else actions.append(node('p', '请在酒馆世界书中编辑原书。', 'ls-muted'));
+            details.append(actions);
+            const appendEntries = (start = 0) => {
+                for (const entry of matches.slice(start, start + 40)) {
+                    const item = fold((entry.disabled ? '已停用 · ' : entry.constant ? '常驻 · ' : '') + entry.title, 'ls-hit');
+                    item.ontoggle = () => {
+                        if (!item.open || item.childElementCount > 1) return;
+                        item.append(node('p', entry.keys.join('、') || '无主关键词', 'ls-muted'),
+                            node('div', entry.content, 'ls-body'));
+                        if (entry.skillMeta) {
+                            const info = fold('检索摘要 · Skill');
+                            const meta = entry.skillMeta;
+                            for (const [label, value] of [['摘要', meta.description], ['触发', meta.triggerWhen],
+                                ['实体', meta.entities], ['线索', meta.implicitTriggers], ['排除', meta.excludeWhen]]) {
+                                if (value?.length) info.append(node('p', label + ' · ' + (Array.isArray(value) ? value.join('、') : value)));
+                            }
+                            item.append(info);
+                        }
+                        if (local) item.append(button('编辑', () => edit(b, entry)));
+                    };
+                    details.append(item);
+                }
+                if (matches.length > start + 40) details.append(button('显示更多', e => {
+                    e.target.remove();
+                    appendEntries(start + 40);
+                }));
+            };
+            details.ontoggle = () => { if (details.open && details.childElementCount === 2) appendEntries(); };
+            details.open = !!term;
+            row.append(check, details);
+            shelf.append(row);
+        }
+        if (!shelf.childElementCount) shelf.append(node('p', term ? '没有找到匹配的条目。' : '从酒馆启用世界书，或导入一份 JSON。'));
+        const muted = $('[data-muted]');
+        muted.replaceChildren();
+        if (mutedIds.length) {
+            const box = fold('本局屏蔽 · ' + mutedIds.length);
+            for (const id of mutedIds) {
+                const title = books.flatMap(b => b.entries).find(e => e.id === id)?.title;
+                box.append(button('恢复 · ' + (title || id), act(() => controller.onToggleMute(id, false))));
+            }
+            muted.append(box);
+        }
+    }
+    filter.oninput = renderShelf;
+
+    return { syncHold, sync(data) {
+        syncHold(data.holdReuse, data.hasAnchor);
+        snapshot = data;
+        epoch++;
+        results.replaceChildren();
+        const { config, books, canBridge } = data;
+        const selected = books.filter(b => config.enabledBookIds.includes(b.bookId));
+        const count = selected.reduce((sum, b) => sum + b.entries.filter(e => !e.disabled).length, 0);
+        $('[data-books]').textContent = selected.length ? selected.length + ' 本书 · ' + count + ' 条 ›' : '选择世界书 ›';
+        $('[data-mode]').textContent = modes[config.mode] + ' ›';
+        $('[data-query]').placeholder = selected.length === 1 && selected[0].bookName === '雾港编年史'
+            ? '试试「我摸了摸赤铜怀表。」' : '输入下一句，或留空使用当前对话';
+        $('[data-tip]').textContent = config.mode === 'local' ? '仅预览，不写入聊天' : '试查可能调用在线服务';
+        $('.ls-switch span').textContent = config.enabled ? '已启用' : '已暂停';
+        $('[data-network]').hidden = config.mode === 'local';
+        all('[data-precision]').forEach(el => el.hidden = !canBridge);
+        for (const input of all('[data-key]')) {
+            const value = config[input.dataset.key];
+            if (input.type === 'checkbox') input.checked = !!value;
+            else if (input !== document.activeElement) input.value = value ?? '';
+        }
+        $('[data-aliases]').value = normalizeAliases(config.aliases).map(a => a.patterns.join(' | ')).join('\n');
+        renderShelf();
+        if (!books.length && !editor.childElementCount) show(1);
+    } };
 }

@@ -13,12 +13,13 @@ import {
     idbSaveChatRuntimeState,
     idbGetSkillCache,
     idbSaveSkillCache,
-    idbAppendRunLog,
+    idbGetBook,
     exportAllSnapshotJson,
     importSnapshotJson,
 } from './engine/storage.js';
 import { runSemanticWorldbookSearch, clearSwipeCache } from './engine/retrieval_engine.js';
-import { packWorldbookEntries, formatPromptPayload } from './engine/injector.js';
+import { canManage, nativeBooks, planNativeScan, withNativeOutcome } from './engine/native.js';
+import { formatPromptPayload } from './engine/injector.js';
 import { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/skill_builder.js';
 import { mountLoreSensePanel, mountStatusCapsule } from './ui/panel.js';
 
@@ -27,15 +28,22 @@ const PROMPT_TAG = 'loresense_worldbook';
 
 const DEFAULT_CONFIG = {
     enabled: true,
-    mode: 'auto',
+    mode: 'local',
+    precision: false,
+    reduceNoise: true,
+    competeSimilar: true,
+    roleContext: true,
+    aliases: [],
+    maxHops: 2,
     maxTotalChars: 0,
     depth: 3,
-    timeoutMs: 0,
+    timeoutMs: 8000,
     vibeFloor: 0.25,
     decisionV2: true,
     singleQuestion: 'graded',
     decisionThreshold: 0.55,
-    crossfire: true,
+    crossfire: false,
+    crossfireDefaultRevision: 1,
     compactSkill: true,
     scanDepth: 2,
     decisionBase: '',
@@ -60,6 +68,7 @@ const stRootUrl = new URL(
 );
 
 async function safeImport(relPath) {
+    if (!import.meta.url.includes('/scripts/extensions/') || globalThis.location?.pathname.endsWith('/ui/preview.html')) return null;
     try {
         return await import(new URL(relPath, stRootUrl).href);
     } catch {
@@ -89,6 +98,14 @@ function getConfig() {
         extension_settings[MODULE_NAME] = { ...DEFAULT_CONFIG };
     }
     const cfg = extension_settings[MODULE_NAME];
+    // The previous release enabled source-text confirmation by default. Migrate
+    // that implicit setting once, while preserving any deliberate toggle made
+    // after this revision.
+    if (cfg.crossfireDefaultRevision === undefined) {
+        if (cfg.crossfire === true) cfg.crossfire = false;
+        cfg.crossfireDefaultRevision = 1;
+        saveSettingsDebounced();
+    }
     for (const [k, v] of Object.entries(DEFAULT_CONFIG)) {
         if (cfg[k] === undefined) cfg[k] = Array.isArray(v) ? [...v] : v;
     }
@@ -98,268 +115,244 @@ function getConfig() {
 let panelView = null;
 let capsuleView = null;
 let lastSearchResult = null;
-let cachedStBooks = [];
-let cachedLocalBooks = [];
+let books = [];
+let revision = 0;
+let pending = null;
+let observing = null;
+let running;
+let refreshVersion = 0;
+let savingHold = null;
 
-async function loadActiveStWorldbooks() {
-    const out = [];
-    if (!worldInfoMod || typeof worldInfoMod.loadWorldInfo !== 'function') return out;
-    const names = new Set();
-    if (Array.isArray(worldInfoMod.selected_world_info)) {
-        worldInfoMod.selected_world_info.forEach((n) => n && names.add(String(n)));
-    }
-    const ctx = getContext();
-    const charWorld = ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world;
-    if (charWorld) names.add(String(charWorld));
-
-    for (const name of names) {
-        try {
-            const raw = await worldInfoMod.loadWorldInfo(name);
-            if (!raw) continue;
-            const parsed = parseWorldbookJson(raw, { bookId: `st:${name}`, bookName: name });
-            const skillCache = await idbGetSkillCache(parsed.bookId).catch(() => ({}));
-            out.push({ ...parsed, entries: mergeCachedSkillMeta(parsed.entries || [], skillCache, { skillV2: true }), source: 'st' });
-        } catch (err) {
-            console.warn(`[LoreSense] Failed loading ST World Info "${name}":`, err);
-        }
-    }
-    return out;
-}
+const chatId = () => String(getContext().chatId || 'default');
+const canBridge = Boolean(worldInfoMod?.getSortedEntries && eventSource?.emit &&
+    event_types.WORLDINFO_ENTRIES_LOADED && event_types.WORLDINFO_FORCE_ACTIVATE);
 
 async function loadAllBooks() {
+    const native = canBridge ? nativeBooks(await worldInfoMod.getSortedEntries(), worldInfoMod) : [];
+    const local = await idbListBooks();
+    const list = await Promise.all([...native, ...local.map(book => ({ ...book, source: 'local' }))].map(async book => {
+        const cache = await idbGetSkillCache(book.bookId).catch(() => ({}));
+        const entries = mergeCachedSkillMeta(book.entries, cache, { skillV2: true });
+        return { ...book, entries };
+    }));
     const cfg = getConfig();
-    cachedStBooks = await loadActiveStWorldbooks();
-    const stored = await idbListBooks();
-    cachedLocalBooks = await Promise.all(
-        stored.map(async (b) => {
-            const skillCache = await idbGetSkillCache(b.bookId).catch(() => ({}));
-            return { ...b, entries: mergeCachedSkillMeta(b.entries || [], skillCache, { skillV2: true }), source: 'local' };
-        })
-    );
-
-    const allBooks = [...cachedStBooks, ...cachedLocalBooks];
-    // Auto-enable discovered books only on first initialization (preserve explicit uncheck-all)
-    if (!cfg.booksInitialized && cfg.enabledBookIds.length === 0 && allBooks.length > 0) {
-        cfg.enabledBookIds = allBooks.map((b) => b.bookId);
+    if (!cfg.booksInitialized && !cfg.enabledBookIds.length && list.length) {
+        cfg.enabledBookIds = list.map(b => b.bookId);
         cfg.booksInitialized = true;
         saveSettingsDebounced();
     }
-    return allBooks;
+    return list;
 }
 
 async function refreshBooksList() {
-    const cfg = getConfig();
-    const allBooks = await loadAllBooks();
-
-    panelView?.sync({
-        config: cfg,
-        books: allBooks.map((b) => ({
-            bookId: b.bookId,
-            bookName: b.bookName,
-            source: b.source,
-            count: Array.isArray(b.entries) ? b.entries.length : 0,
-        })),
-    });
-    return allBooks;
+    const version = ++refreshVersion;
+    const [list, runtime] = await Promise.all([loadAllBooks(), idbGetChatRuntimeState(chatId())]);
+    if (version !== refreshVersion) return;
+    books = list;
+    panelView?.sync({ config: getConfig(), books, mutedIds: runtime.mutedIds, canBridge,
+        holdReuse: runtime.holdReuse === true, hasAnchor: Boolean(runtime.reuseAnchor) });
 }
 
-function getManagedEntries(allBooks, cfg) {
-    const enabledSet = new Set(cfg.enabledBookIds || []);
-    const entries = [];
-    for (const b of allBooks) {
-        if (!enabledSet.has(b.bookId)) continue;
-        if (Array.isArray(b.entries)) {
-            for (const e of b.entries) {
-                entries.push(e._bookSource === b.source ? e : { ...e, _bookSource: b.source });
-            }
-        }
-    }
-    return entries;
+function clearPrompt() {
+    setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, Number(getConfig().depth), false, extension_prompt_roles.SYSTEM);
 }
 
-function injectPromptFromResult(result, cfg) {
-    if (!result || result.skipped) {
-        setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, Number(cfg.depth ?? 3), false, extension_prompt_roles.SYSTEM);
-        return;
-    }
-    const packed = packWorldbookEntries({
-        pinned: result.pinned,
-        selected: result.selected,
-        maxTotalChars: cfg.maxTotalChars,
-        includeConstantInInjection: cfg.includeConstantInInjection ?? 'local',
-    });
-    const formatted = formatPromptPayload(packed.injectedEntries, {
-        xmlTag: PROMPT_TAG,
-        defaultDepth: Number(cfg.depth ?? 3),
-    });
-    setExtensionPrompt(
-        PROMPT_TAG,
-        formatted.text,
-        extension_prompt_types.IN_CHAT,
-        formatted.depth,
-        false,
-        extension_prompt_roles.SYSTEM
-    );
+function invalidate() {
+    revision++;
+    running?.abort();
+    running = null;
+    pending = observing = lastSearchResult = null;
+    clearSwipeCache();
+    clearPrompt();
+    capsuleView?.update({ state: getConfig().enabled ? 'idle' : 'paused' });
 }
 
-/**
- * SillyTavern Generate Interceptor (registered via manifest.json `generate_interceptor`)
- */
-globalThis.loreSenseGenerateInterceptor = async function loreSenseGenerateInterceptor(chat, _contextSize, _abort, type) {
-    const cfg = getConfig();
-    if (!cfg.enabled) {
-        setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, Number(cfg.depth ?? 3), false, extension_prompt_roles.SYSTEM);
-        capsuleView?.update({ state: 'paused' });
-        return;
-    }
-    if (type === 'quiet') return;
+function changed() {
+    invalidate();
+    saveSettingsDebounced();
+    return refreshBooksList();
+}
 
+function managedEntries(list, cfg) {
+    const enabled = new Set(cfg.enabledBookIds);
+    const active = list.filter(b => enabled.has(b.bookId));
+    const nativeBodies = new Set(list.filter(b => b.source === 'st')
+        .flatMap(b => b.entries.filter(e => !e.disabled).map(e => e.content.trim())));
+    return active.flatMap(b => b.entries.filter(e => b.source === 'st'
+        ? canManage(e) : !nativeBodies.has(e.content.trim()))
+        .map(e => ({ ...e, _bookSource: b.source })));
+}
+
+async function search(messages, preview, signal) {
     const ctx = getContext();
-    const chatId = String(ctx?.chatId || 'default');
-    const allBooks = await loadAllBooks();
-    const entries = getManagedEntries(allBooks, cfg);
+    const id = chatId();
+    const cfg = { ...getConfig(), bypassCache: preview };
+    const [all, saved] = await Promise.all([loadAllBooks(), idbGetChatRuntimeState(id)]);
+    const entries = managedEntries(all, cfg);
+    if (!entries.length && preview) throw new Error('请先选择有可检索条目的世界书');
+    const floor = messages.filter(m => m.is_user || m.role === 'user').length;
+    // Replaying one user turn starts with its pre-turn timers, even after reload.
+    const previous = saved.floor === floor && saved.beforeTurn ? saved.beforeTurn
+        : saved.floor > floor ? {} : saved;
+    const beforeTurn = { stickyMap: previous.stickyMap || {}, cooldownMap: previous.cooldownMap || {},
+        turnCounter: previous.turnCounter || 0 };
+    const result = await runSemanticWorldbookSearch({
+        entries, chatMessages: messages, config: cfg, signal,
+        runtimeState: { ...beforeTurn, mutedIds: saved.mutedIds, chatId: id,
+            holdReuse: !preview && saved.holdReuse === true,
+            reuseAnchor: preview ? null : saved.reuseAnchor },
+        context: { chatId: id, turnIndex: beforeTurn.turnCounter + 1, charName: ctx.name2 || '',
+            userName: ctx.name1 || '', sceneNote: ctx.chatMetadata?.note_prompt || '' },
+    });
+    return { result, entries, cfg, state: { ...saved, ...result.nextRuntimeState, floor, beforeTurn } };
+}
 
-    if (entries.length === 0) {
-        setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, Number(cfg.depth ?? 3), false, extension_prompt_roles.SYSTEM);
-        capsuleView?.update({ state: 'done', selected: [], tookMs: 0, modeUsed: 'local', reason: '未勾选任何托管世界书' });
+globalThis.loreSenseGenerateInterceptor = async function (chat, _size, _abort, type) {
+    const version = ++revision;
+    running?.abort();
+    running = null;
+    pending = observing = lastSearchResult = null;
+    clearPrompt();
+    if (!getConfig().enabled || type === 'quiet') {
+        capsuleView?.update({ state: getConfig().enabled ? 'idle' : 'paused' });
         return;
     }
-
+    running = new AbortController();
+    const id = chatId();
+    const current = () => version === revision && id === chatId();
     capsuleView?.update({ state: 'searching' });
-
     try {
-        const runtimeState = await idbGetChatRuntimeState(chatId);
-        const result = await runSemanticWorldbookSearch({
-            entries,
-            chatMessages: Array.isArray(chat) ? chat : (ctx?.chat || []),
-            runtimeState,
-            config: cfg,
-            context: {
-                chatId,
-                charName: ctx?.name2 || '',
-                userName: ctx?.name1 || '',
-                sceneNote: ctx?.chatMetadata?.note_prompt || '',
-            },
-        });
-
+        if (savingHold) await savingHold;
+        if (!current()) return;
+        const { result, entries, cfg, state } = await search(Array.isArray(chat) ? chat : getContext().chat || [], false, running.signal);
+        if (!current()) return;
+        if (!entries.length) {
+            capsuleView?.update({ state: 'idle' });
+            return;
+        }
+        const payload = formatPromptPayload(result.packed.injectedEntries, { defaultDepth: cfg.depth });
+        if (payload.text) setExtensionPrompt(PROMPT_TAG, payload.text, extension_prompt_types.IN_CHAT,
+            payload.depth, false, extension_prompt_roles.SYSTEM);
+        if (canBridge && entries.some(e => e._native)) {
+            pending = { current, entries, apply: planNativeScan(entries, result, cfg.precision && !result.fallbackNote) };
+        }
         lastSearchResult = result;
-        injectPromptFromResult(result, cfg);
-        await idbSaveChatRuntimeState(chatId, result.nextRuntimeState);
-        await idbAppendRunLog({
-            chatId,
-            modeUsed: result.modeUsed,
-            tookMs: result.tookMs,
-            hitCount: result.selected.length,
-            reused: result.reused,
-        });
-
-        capsuleView?.update({
-            state: 'done',
-            selected: result.selected,
-            dropped: result.dropped,
-            tookMs: result.tookMs,
-            modeUsed: result.modeUsed,
-            reused: result.reused,
-            mutedIds: result.nextRuntimeState.mutedIds,
-            reason: result.reason,
-            trace: result.trace,
-        });
-    } catch (err) {
-        console.warn('[LoreSense] Interceptor error:', err);
-        setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, Number(cfg.depth ?? 3), false, extension_prompt_roles.SYSTEM);
-        capsuleView?.update({ state: 'error', error: err?.message || '未知错误' });
+        await idbSaveChatRuntimeState(id, state);
+        if (current()) {
+            capsuleView?.update({ state: 'done', result, holdReuse: state.holdReuse });
+            panelView?.syncHold(state.holdReuse, Boolean(state.reuseAnchor));
+        }
+    } catch (error) {
+        if (!current()) return;
+        pending = null;
+        clearPrompt();
+        capsuleView?.update({ state: 'error', error: error.message });
+    } finally {
+        if (version === revision) running = null;
     }
 };
 
+function bindHostEvents() {
+    const on = (name, fn) => {
+        if (event_types[name]) eventSource?.on(event_types[name], fn);
+    };
+    on('WORLDINFO_ENTRIES_LOADED', async buckets => {
+        const plan = pending;
+        pending = null;
+        if (!plan?.current()) return;
+        observing = plan;
+        const force = plan.apply(buckets);
+        if (force.length) await eventSource.emit(event_types.WORLDINFO_FORCE_ACTIVATE, force);
+    });
+    on('WORLDINFO_SCAN_DONE', args => {
+        if (!observing?.current() || args.state.next || !lastSearchResult) return;
+        lastSearchResult = withNativeOutcome(lastSearchResult, args.activated.entries.values(), observing.entries);
+        observing = null;
+        capsuleView?.update({ state: 'done', result: lastSearchResult });
+    });
+    for (const event of ['GENERATION_ENDED', 'GENERATION_STOPPED']) {
+        on(event, () => {
+            if (event === 'GENERATION_STOPPED') invalidate();
+            pending = observing = null;
+        });
+    }
+    for (const event of ['CHAT_CHANGED', 'WORLDINFO_UPDATED', 'WORLDINFO_SETTINGS_UPDATED']) {
+        on(event, () => {
+            invalidate();
+            refreshBooksList().catch(console.warn);
+        });
+    }
+}
+
 function createUiController() {
     return {
+        onRefresh: refreshBooksList,
+        async onHoldReuse(enabled) {
+            if (running || savingHold) throw new Error('正在处理本轮，请稍后切换持续复用。');
+            const id = chatId();
+            savingHold = (async () => {
+                const saved = await idbGetChatRuntimeState(id);
+                if (id !== chatId()) return;
+                await idbSaveChatRuntimeState(id, { ...saved, holdReuse: enabled });
+                if (id !== chatId()) return;
+                clearSwipeCache();
+                panelView?.syncHold(enabled, Boolean(saved.reuseAnchor));
+                if (lastSearchResult) capsuleView?.update({ state: 'done', result: lastSearchResult, holdReuse: enabled });
+            })();
+            try { await savingHold; } finally { savingHold = null; }
+        },
         onUpdateConfig(patch) {
-            const cfg = getConfig();
-            for (const [k, v] of Object.entries(patch || {})) {
-                if (v === undefined && k in DEFAULT_CONFIG) {
-                    const def = DEFAULT_CONFIG[k];
-                    cfg[k] = Array.isArray(def) ? [...def] : (def && typeof def === 'object' ? { ...def } : def);
-                } else {
-                    cfg[k] = v;
-                }
+            Object.assign(getConfig(), patch);
+            return changed();
+        },
+        onToggleBook(id, enabled) {
+            const set = new Set(getConfig().enabledBookIds);
+            if (enabled) set.add(id);
+            else set.delete(id);
+            return this.onUpdateConfig({ enabledBookIds: [...set], booksInitialized: true });
+        },
+        async onImportBookJson(text, name) {
+            let parsed = parseWorldbookJson(text, { bookName: name });
+            if (!parsed.entries.length) throw new Error('文件中没有世界书条目');
+            if (await idbGetBook(parsed.bookId)) {
+                parsed = parseWorldbookJson(text, { bookName: name, bookId: parsed.bookId + '_' + Date.now() });
             }
-            saveSettingsDebounced();
-            clearSwipeCache();
-            refreshBooksList();
-        },
-        onToggleBook(bookId, checked) {
-            const cfg = getConfig();
-            const set = new Set(cfg.enabledBookIds || []);
-            if (checked) set.add(bookId);
-            else set.delete(bookId);
-            cfg.enabledBookIds = Array.from(set);
-            cfg.booksInitialized = true;
-            saveSettingsDebounced();
-            clearSwipeCache();
-            refreshBooksList();
-        },
-        async onImportBookJson(rawText, nameHint) {
-            const parsed = parseWorldbookJson(rawText, { bookName: nameHint });
             await idbSaveBook(parsed);
-            const cfg = getConfig();
-            if (!cfg.enabledBookIds.includes(parsed.bookId)) {
-                cfg.enabledBookIds.push(parsed.bookId);
-                saveSettingsDebounced();
-            }
-            clearSwipeCache();
-            await refreshBooksList();
+            await this.onToggleBook(parsed.bookId, true);
         },
-        async onDeleteBook(bookId) {
-            await idbDeleteBook(bookId);
-            const cfg = getConfig();
-            cfg.enabledBookIds = (cfg.enabledBookIds || []).filter((id) => id !== bookId);
-            saveSettingsDebounced();
-            clearSwipeCache();
-            await refreshBooksList();
+        async onSaveLocalBook(name, raw, bookId) {
+            if (bookId && !books.some(b => b.source === 'local' && b.bookId === bookId)) {
+                throw new Error('只能编辑本地世界书');
+            }
+            const book = parseWorldbookJson(raw, { bookName: name, bookId: bookId || 'local:' + (crypto.randomUUID?.() ?? Date.now()) });
+            await idbSaveBook(book);
+            if (!bookId) await this.onToggleBook(book.bookId, true);
+            else await changed();
+            return book.bookId;
+        },
+        async onDeleteBook(id) {
+            await idbDeleteBook(id);
+            await this.onToggleBook(id, false);
         },
         async onLoadDemoBook() {
-            const demoUrl = new URL('./examples/demo-worldbook.json', import.meta.url).href;
-            const res = await fetch(demoUrl);
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const text = await res.text();
-            await this.onImportBookJson(text, '雾港编年史（演示世界书）');
+            const res = await fetch(new URL('./examples/demo-worldbook-skill.json', import.meta.url));
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            await this.onImportBookJson(await res.text(), '雾港编年史');
         },
-        async onRunSandboxTest(queryText) {
-            const cfg = getConfig();
-            const allBooks = await loadAllBooks();
-            const entries = getManagedEntries(allBooks, cfg);
-            return await runSemanticWorldbookSearch({
-                entries,
-                chatMessages: [{ is_user: true, name: getContext()?.name1 || '玩家', mes: queryText }],
-                config: { ...cfg, bypassCache: true },
-                context: { charName: getContext()?.name2 || '角色', userName: getContext()?.name1 || '玩家' },
-            });
+        async onRunSandboxTest(text) {
+            const messages = [...(getContext().chat || [])];
+            if (text.trim()) messages.push({ is_user: true, mes: text });
+            if (!messages.length) throw new Error('请先输入试查文本');
+            return (await search(messages, true)).result;
         },
-        async onToggleMute(entryId, shouldMute) {
-            const cfg = getConfig();
-            const chatId = String(getContext()?.chatId || 'default');
-            const st = await idbGetChatRuntimeState(chatId);
-            const set = new Set(st.mutedIds || []);
-            if (shouldMute) set.add(entryId);
-            else set.delete(entryId);
-            st.mutedIds = Array.from(set);
-            await idbSaveChatRuntimeState(chatId, st);
-            clearSwipeCache();
-            if (lastSearchResult) {
-                const filtered = {
-                    ...lastSearchResult,
-                    selected: lastSearchResult.selected.filter((s) => !set.has(s.id)),
-                };
-                injectPromptFromResult(filtered, cfg);
-                capsuleView?.update({
-                    state: 'done',
-                    selected: lastSearchResult.selected,
-                    dropped: lastSearchResult.dropped,
-                    tookMs: lastSearchResult.tookMs,
-                    modeUsed: lastSearchResult.modeUsed,
-                    mutedIds: st.mutedIds,
-                });
-            }
+        async onToggleMute(entryId, muted) {
+            const id = chatId();
+            const state = await idbGetChatRuntimeState(id);
+            const ids = new Set(state.mutedIds);
+            if (muted) ids.add(entryId);
+            else ids.delete(entryId);
+            await idbSaveChatRuntimeState(id, { ...state, mutedIds: [...ids] });
+            return changed();
         },
         async onBuildSkillMeta({ signal = null, onProgress = null } = {}) {
             const cfg = getConfig();
@@ -431,8 +424,7 @@ function createUiController() {
         },
         async onImportSnapshot(jsonStr) {
             const res = await importSnapshotJson(jsonStr);
-            clearSwipeCache();
-            await refreshBooksList();
+            await changed();
             return res;
         },
     };
@@ -450,9 +442,10 @@ function registerSlashCommands() {
                 callback: async (_args, value) => {
                     const input = String(value || '').trim();
                     if (input === 'clear') {
-                        clearSwipeCache();
+                        invalidate();
                         const chatId = String(getContext()?.chatId || 'default');
-                        await idbSaveChatRuntimeState(chatId, { stickyMap: {}, cooldownMap: {}, mutedIds: [] });
+                        await idbSaveChatRuntimeState(chatId, { ...await idbGetChatRuntimeState(chatId), beforeTurn: null, stickyMap: {}, cooldownMap: {}, mutedIds: [], holdReuse: false, reuseAnchor: null });
+                        await refreshBooksList();
                         return 'LoreSense 缓存与本局粘性/冷却状态已清空。';
                     }
                     if (input.startsWith('test ')) {
@@ -493,17 +486,12 @@ async function initExtension() {
         capsuleView = mountStatusCapsule(capHost, controller);
     }
 
-    await refreshBooksList();
+    bindHostEvents();
     registerSlashCommands();
-
-    if (eventSource && event_types.CHAT_CHANGED) {
-        eventSource.on(event_types.CHAT_CHANGED, () => {
-            clearSwipeCache();
-            lastSearchResult = null;
-            refreshBooksList();
-            capsuleView?.update({ state: getConfig().enabled ? 'idle' : 'paused' });
-        });
-    }
+    if (!extMod && location.pathname.endsWith('/ui/preview.html') && !(await idbListBooks()).length) {
+        await controller.onLoadDemoBook();
+    } else await refreshBooksList();
+    capsuleView?.update({ state: getConfig().enabled ? 'idle' : 'paused' });
 }
 
 if (typeof document !== 'undefined') {
