@@ -18,7 +18,8 @@ import {
     importSnapshotJson,
 } from './engine/storage.js';
 import { runSemanticWorldbookSearch, clearSwipeCache, configuredServices } from './engine/retrieval_engine.js';
-import { canManage, nativeBooks, planNativeScan, withNativeOutcome } from './engine/native.js';
+import { nativeBooks, planNativeScan, withNativeOutcome } from './engine/native.js';
+import { bookScopes, changeSelection, selectedBooks } from './engine/entry_scope.js';
 import { formatPromptPayload } from './engine/injector.js';
 import { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/skill_builder.js';
 import { mountLoreSensePanel, mountStatusCapsule } from './ui/panel.js';
@@ -57,8 +58,7 @@ const DEFAULT_CONFIG = {
     temperature: '',
     reasoningEffort: '',
     retrievalLimits: {},
-    booksInitialized: false,
-    enabledBookIds: [],
+    entrySelection: {},
 };
 
 const stRootUrl = new URL(
@@ -93,12 +93,26 @@ const eventSource = scriptMod?.eventSource;
 const event_types = scriptMod?.event_types || {};
 const extension_prompt_types = scriptMod?.extension_prompt_types || { IN_CHAT: 1 };
 const extension_prompt_roles = scriptMod?.extension_prompt_roles || { SYSTEM: 0 };
+const previewOnly = !extMod && globalThis.location?.pathname.endsWith('/ui/preview.html');
+const previewSelectionKey = 'loresense.preview.entrySelection';
 
 function getConfig() {
     if (!extension_settings[MODULE_NAME] || typeof extension_settings[MODULE_NAME] !== 'object') {
         extension_settings[MODULE_NAME] = { ...DEFAULT_CONFIG };
+        if (previewOnly) {
+            try {
+                extension_settings[MODULE_NAME].entrySelection = JSON.parse(localStorage.getItem(previewSelectionKey)) || {};
+            } catch { /* The standalone preview also works without storage. */ }
+        }
     }
     const cfg = extension_settings[MODULE_NAME];
+    // The old book list included automatic selections, not individual consent.
+    if (cfg.enabledBookIds !== undefined || cfg.booksInitialized !== undefined) {
+        delete cfg.enabledBookIds;
+        delete cfg.booksInitialized;
+        cfg.entrySelection = {};
+        saveSettingsDebounced();
+    }
     // Old offline users may have saved credentials for manual summary building.
     // Do not start sending their conversations until they enable retrieval.
     if (!cfg.mode || cfg.mode === 'local') {
@@ -128,6 +142,8 @@ let revision = 0;
 let pending = null;
 let observing = null;
 let running;
+let previewRequest;
+let skillRequest;
 let refreshVersion = 0;
 let savingHold = null;
 
@@ -143,12 +159,6 @@ async function loadAllBooks() {
         const entries = mergeCachedSkillMeta(book.entries, cache, { skillV2: true });
         return { ...book, entries };
     }));
-    const cfg = getConfig();
-    if (!cfg.booksInitialized && !cfg.enabledBookIds.length && list.length) {
-        cfg.enabledBookIds = list.map(b => b.bookId);
-        cfg.booksInitialized = true;
-        saveSettingsDebounced();
-    }
     return list;
 }
 
@@ -156,7 +166,7 @@ async function refreshBooksList() {
     const version = ++refreshVersion;
     const [list, runtime] = await Promise.all([loadAllBooks(), idbGetChatRuntimeState(chatId())]);
     if (version !== refreshVersion) return;
-    books = list;
+    books = bookScopes(list, getConfig().entrySelection);
     panelView?.sync({ config: getConfig(), books, mutedIds: runtime.mutedIds, canBridge,
         holdReuse: runtime.holdReuse === true, hasAnchor: Boolean(runtime.reuseAnchor) });
 }
@@ -168,6 +178,7 @@ function clearPrompt() {
 function invalidate() {
     revision++;
     running?.abort();
+    previewRequest?.abort();
     running = null;
     pending = observing = lastSearchResult = null;
     clearSwipeCache();
@@ -181,14 +192,28 @@ function changed() {
     return refreshBooksList();
 }
 
-function managedEntries(list, cfg) {
-    const enabled = new Set(cfg.enabledBookIds);
-    const active = list.filter(b => enabled.has(b.bookId));
-    const nativeBodies = new Set(list.filter(b => b.source === 'st')
-        .flatMap(b => b.entries.filter(e => !e.disabled).map(e => e.content.trim())));
-    return active.flatMap(b => b.entries.filter(e => b.source === 'st'
-        ? canManage(e) : !nativeBodies.has(e.content.trim()))
-        .map(e => ({ ...e, _bookSource: b.source })));
+function saveSelection(selection) {
+    skillRequest?.abort();
+    getConfig().entrySelection = selection;
+    if (previewOnly) {
+        try { localStorage.setItem(previewSelectionKey, JSON.stringify(selection)); }
+        catch { /* Changes still apply for the lifetime of this page. */ }
+    }
+    invalidate();
+    saveSettingsDebounced();
+}
+
+// Dropping a book or a UID must not transfer its selection to a later import.
+function resetBookSelection(ids, retained = []) {
+    const next = new Map(Object.entries(getConfig().entrySelection));
+    for (const id of ids) {
+        const keep = new Set(retained.map(e => e.uid));
+        const saved = (next.get(id) || []).filter(uid => keep.has(uid));
+        if (saved.length) next.set(id, saved);
+        else next.delete(id);
+    }
+    saveSelection(Object.fromEntries(next));
+    return refreshBooksList();
 }
 
 async function search(messages, preview, signal) {
@@ -196,8 +221,13 @@ async function search(messages, preview, signal) {
     const id = chatId();
     const cfg = { ...getConfig(), bypassCache: preview };
     const [all, saved] = await Promise.all([loadAllBooks(), idbGetChatRuntimeState(id)]);
-    const entries = managedEntries(all, cfg);
-    if (!entries.length && preview) throw new Error('请先选择有可检索条目的世界书');
+    signal?.throwIfAborted();
+    const entries = selectedBooks(bookScopes(all, cfg.entrySelection))
+        .flatMap(b => b.entries.map(e => ({ ...e, _bookSource: b.source })));
+    if (!entries.length) {
+        if (preview) throw new Error('请先在「书架」勾选需要检索的条目');
+        return { entries };
+    }
     const floor = messages.filter(m => m.is_user || m.role === 'user').length;
     // Replaying one user turn starts with its pre-turn timers, even after reload.
     const previous = saved.floor === floor && saved.beforeTurn ? saved.beforeTurn
@@ -221,7 +251,7 @@ globalThis.loreSenseGenerateInterceptor = async function (chat, _size, _abort, t
     running = null;
     pending = observing = lastSearchResult = null;
     clearPrompt();
-    if (!getConfig().enabled || type === 'quiet') {
+    if (!getConfig().enabled || type === 'quiet' || !Object.keys(getConfig().entrySelection).length) {
         capsuleView?.update({ state: getConfig().enabled ? 'idle' : 'paused' });
         return;
     }
@@ -317,11 +347,8 @@ function createUiController() {
             Object.assign(getConfig(), patch);
             return changed();
         },
-        onToggleBook(id, enabled) {
-            const set = new Set(getConfig().enabledBookIds);
-            if (enabled) set.add(id);
-            else set.delete(id);
-            return this.onUpdateConfig({ enabledBookIds: [...set], booksInitialized: true });
+        onSelectEntries(targets, action) {
+            saveSelection(changeSelection(getConfig().entrySelection, targets, action));
         },
         async onImportBookJson(text, name) {
             let parsed = parseWorldbookJson(text, { bookName: name });
@@ -330,7 +357,7 @@ function createUiController() {
                 parsed = parseWorldbookJson(text, { bookName: name, bookId: parsed.bookId + '_' + Date.now() });
             }
             await idbSaveBook(parsed);
-            await this.onToggleBook(parsed.bookId, true);
+            await resetBookSelection([parsed.bookId]);
         },
         async onSaveLocalBook(name, raw, bookId) {
             if (bookId && !books.some(b => b.source === 'local' && b.bookId === bookId)) {
@@ -338,13 +365,12 @@ function createUiController() {
             }
             const book = parseWorldbookJson(raw, { bookName: name, bookId: bookId || 'local:' + (crypto.randomUUID?.() ?? Date.now()) });
             await idbSaveBook(book);
-            if (!bookId) await this.onToggleBook(book.bookId, true);
-            else await changed();
+            await resetBookSelection([book.bookId], bookId ? book.entries : []);
             return book.bookId;
         },
         async onDeleteBook(id) {
             await idbDeleteBook(id);
-            await this.onToggleBook(id, false);
+            await resetBookSelection([id]);
         },
         async onLoadDemoBook() {
             const res = await fetch(new URL('./examples/demo-worldbook-skill.json', import.meta.url));
@@ -355,7 +381,9 @@ function createUiController() {
             const messages = [...(getContext().chat || [])];
             if (text.trim()) messages.push({ is_user: true, mes: text });
             if (!messages.length) throw new Error('请先输入试查文本');
-            return (await search(messages, true)).result;
+            previewRequest?.abort();
+            previewRequest = new AbortController();
+            return (await search(messages, true, previewRequest.signal)).result;
         },
         async onToggleMute(entryId, muted) {
             const id = chatId();
@@ -366,15 +394,16 @@ function createUiController() {
             await idbSaveChatRuntimeState(id, { ...state, mutedIds: [...ids] });
             return changed();
         },
-        async onBuildSkillMeta({ signal = null, onProgress = null } = {}) {
+        async onBuildSkillMeta({ request, onProgress = null }) {
+            skillRequest = request;
+            const { signal } = request;
             const cfg = getConfig();
             if (!cfg.llmBase || !cfg.llmModel) {
                 throw new Error('请先在「设置 → 检索服务 → 语言模型」中填写接口地址与模型名');
             }
             const allBooks = await loadAllBooks();
-            const enabledSet = new Set(cfg.enabledBookIds || []);
-            const targets = allBooks.filter((b) => enabledSet.has(b.bookId));
-            if (!targets.length) throw new Error('未勾选任何托管世界书');
+            const targets = selectedBooks(bookScopes(allBooks, cfg.entrySelection));
+            if (!targets.some(b => b.entries.some(e => !e.constant))) throw new Error('请先在「书架」勾选需要生成摘要的非常驻条目');
 
             let totalGreen = 0;
             let totalNative = 0;
@@ -435,8 +464,9 @@ function createUiController() {
             setTimeout(() => URL.revokeObjectURL(url), 1000);
         },
         async onImportSnapshot(jsonStr) {
-            const res = await importSnapshotJson(jsonStr);
-            await changed();
+            const snapshot = JSON.parse(jsonStr);
+            const res = await importSnapshotJson(snapshot);
+            await resetBookSelection(snapshot.books.map(b => b?.bookId));
             return res;
         },
     };
@@ -500,7 +530,7 @@ async function initExtension() {
 
     bindHostEvents();
     registerSlashCommands();
-    if (!extMod && location.pathname.endsWith('/ui/preview.html') && !(await idbListBooks()).length) {
+    if (previewOnly && !(await idbListBooks()).length) {
         await controller.onLoadDemoBook();
     } else await refreshBooksList();
     capsuleView?.update({ state: getConfig().enabled ? 'idle' : 'paused' });

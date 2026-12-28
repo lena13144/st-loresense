@@ -5,6 +5,7 @@
  */
 
 import { registerRetrievalTests } from './retrieval.mjs';
+import { registerScopeTests } from './entry_scope.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
@@ -885,6 +886,7 @@ test('Test 22: 默认不限字数/不限时、第一阶段摘要宽召回与二�
 });
 
 registerRetrievalTests(test);
+registerScopeTests(test);
 
 let passed = 0;
 let failed = 0;

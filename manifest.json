@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "LoreSense",
-    "version": "0.2.6",
+    "version": "0.2.7",
     "homePage": "https://github.com/lena13144/st-loresense",
     "generate_interceptor": "loreSenseGenerateInterceptor",
     "auto_update": false

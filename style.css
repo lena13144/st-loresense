@@ -210,15 +210,26 @@ html[data-loresense-theme="follow"] .ls-app {
 .ls-app .ls-hit summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: start; }
 .ls-app .ls-reason { display: block; max-width: 40ch; color: var(--ls-accent); font-size: 13px; font-weight: 500; }
 .ls-app .ls-other :is(summary, .ls-reason) { color: var(--ls-muted); }
-.ls-app .ls-body { max-height: 32vh; margin: 6px 0 12px; padding: 12px; overflow: auto; white-space: pre-wrap; color: #e4e5e8; background: var(--ls-bg); border-left: 2px solid var(--ls-line-strong); border-radius: 2px; }
+.ls-app .ls-body { max-height: 32vh; margin: 6px 0 12px; padding: 12px; overflow: auto; white-space: pre-wrap; color: var(--ink); background: var(--ls-bg); border-left: 2px solid var(--ls-line-strong); border-radius: 2px; }
 
 .ls-app .ls-tools { justify-content: flex-start; margin-bottom: 12px; }
 .ls-app .ls-tools button { padding-inline: 4px; }
 .ls-app .ls-book { display: flex; gap: 10px; align-items: flex-start; border-top: 1px solid var(--ls-line); }
 .ls-app .ls-book > details { flex: 1; min-width: 0; border-top: 0; }
-.ls-app .ls-book > input { margin-top: 15px; }
+.ls-app .ls-book > input[type=checkbox], .ls-app .ls-entry > input[type=checkbox] { margin: 14px 0 0; }
+.ls-app .ls-book input[type=checkbox]:disabled { cursor: not-allowed; opacity: .45; }
 .ls-app .ls-book > details > summary { font-weight: 680; }
 .ls-app .ls-book > details > summary span { display: block; margin-top: 2px; color: var(--ls-muted); font-size: 13px; font-weight: 400; }
+.ls-app .ls-bulk { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 5px; color: var(--ls-muted); font-size: 13px; padding: 4px 0; }
+.ls-app [data-shelf] > .ls-bulk { border-top: 1px solid var(--ls-line-strong); color: var(--ink); font-weight: 600; }
+.ls-app .ls-bulk > div { display: flex; margin-left: auto; }
+.ls-app .ls-bulk button { min-height: 36px; padding: 6px 7px; font-size: 13px; color: var(--ls-accent); }
+.ls-app .ls-bulk button:disabled { cursor: not-allowed; }
+.ls-app .ls-entry { display: flex; gap: 10px; align-items: flex-start; border-top: 1px solid var(--ls-line); }
+.ls-app .ls-entry > details { flex: 1; min-width: 0; border: none; }
+.ls-app .ls-entry-note { display: inline-block; margin-left: 8px; font-size: 12px; color: var(--ls-muted); }
+.ls-app .ls-entry input:disabled + details > summary { color: var(--ls-muted); }
+.ls-app .ls-entries { padding-bottom: 12px; }
 .ls-app .ls-actions { justify-content: flex-start; padding: 3px 0 10px; }
 .ls-app .ls-actions button { color: var(--ls-muted); }
 .ls-app [data-muted] { margin-top: 18px; }

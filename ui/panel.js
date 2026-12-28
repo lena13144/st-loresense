@@ -1,6 +1,7 @@
 import { exportWorldbookJson } from '../engine/worldbook_adapter.js';
 import { normalizeAliases } from '../engine/query_builder.js';
 import { configuredServices, serviceLabels } from '../engine/retrieval_engine.js';
+import { isSelected, selectedBooks } from '../engine/entry_scope.js';
 
 function node(tag, text, className) {
     const el = document.createElement(tag);
@@ -120,7 +121,7 @@ export function mountLoreSensePanel(host, controller) {
           <div data-results aria-live="polite"></div>
         </section>
         <section data-page hidden>
-          <div class="ls-page-heading"><div><h2>书架</h2><p>管理已接入的世界书，展开条目查看原文与检索摘要。</p></div></div>
+          <div class="ls-page-heading"><div><h2>书架</h2><p>只处理已选条目，其余原生条目由酒馆管理。</p></div></div>
           <div class="ls-tools"></div>
           <input type="search" data-filter placeholder="搜索书名、关键词或正文" aria-label="搜索书架">
           <div data-shelf></div>
@@ -148,8 +149,8 @@ export function mountLoreSensePanel(host, controller) {
             <label><input type="checkbox" data-key="crossfire"> 二阶段原文确认</label>
             <p class="ls-muted">默认只用 Skill 初筛。手动打开后，约 0.4 分以上的候选再读取原文确认。没有 Skill 的条目始终直接读取正文。</p>
           </details>
-          <label data-precision><input type="checkbox" data-key="precision"> 接管原生普通绿灯</label>
-          <p class="ls-muted" data-precision>默认仅补充。接管后，未推荐的普通绿灯将跳过本轮扫描。常驻、时效和特殊规则仍由酒馆处理。</p>
+          <label data-precision><input type="checkbox" data-key="precision"> 接管已勾选的原生普通绿灯</label>
+          <p class="ls-muted" data-precision>默认只补充推荐。开启后，仅过滤书架中已勾选但本轮未推荐的普通绿灯。未勾选的条目和常驻、时效、特殊规则仍由酒馆处理。</p>
           <label><input type="checkbox" data-key="reduceNoise"> 减少共用关键词和密集关联误触</label>
           <label><input type="checkbox" data-key="roleContext"> 结合本轮回复角色检索</label>
           <p class="ls-muted">闲聊也会参考角色的说话方式和近期互动。旁白卡或多人共用一张卡时可关闭。</p>
@@ -167,7 +168,7 @@ export function mountLoreSensePanel(host, controller) {
           <details><summary>检索摘要 · Skill</summary>
             <label><input type="checkbox" data-key="compactSkill"> Decision 使用自然语言摘要</label>
             <p class="ls-muted">只发送 Skill 里的自然语言摘要，不发送触发条件、实体列表或排除条件。</p>
-            <p class="ls-muted">手动调用上方语言模型，发送已选书中待处理的条目正文，可能产生费用。摘要仅用于检索。</p>
+            <p class="ls-muted">手动调用上方语言模型，只发送书架中已勾选且待处理的非常驻条目正文，可能产生费用。</p>
             <div class="ls-row"><button data-build type="button">生成缺失摘要</button><span data-progress></span></div>
           </details>
           <details><summary>备份与恢复</summary>
@@ -253,8 +254,22 @@ export function mountLoreSensePanel(host, controller) {
     $('[data-aliases]').onchange = act(e => controller.onUpdateConfig({ aliases: e.target.value.split('\n')
         .map(line => line.split('|').map(s => s.trim()).filter(Boolean)).filter(row => row.length > 1) }));
     const run = $('[data-run]');
+    function updateTrial() {
+        const { config, books } = snapshot;
+        const selected = selectedBooks(books);
+        const count = selected.reduce((sum, b) => sum + b.entries.length, 0);
+        const [service] = configuredServices(config);
+        $('[data-books]').textContent = count ? selected.length + ' 本书 · ' + count + ' 条 ›' : '去书架勾选条目 ›';
+        $('[data-mode]').textContent = (serviceLabels[service] || '未配置检索服务') + ' ›';
+        $('[data-query]').placeholder = selected.length === 1 && selected[0].bookName === '雾港编年史'
+            ? '试试「我摸了摸赤铜怀表。」' : '输入下一句，或留空使用当前对话';
+        $('[data-tip]').textContent = !count ? '尚未选择条目，自动检索已跳过' : service
+            ? '试查会调用检索服务，可能产生费用' : '请先配置 Decision、重排或语言模型';
+        if (!run.disabled) run.textContent = !count ? '选择条目' : service ? '试查' : '配置服务';
+    }
     run.onclick = act(async () => {
-        if (!configuredServices(snapshot?.config).length) return openServiceSettings();
+        if (!snapshot || !selectedBooks(snapshot.books).length) return show(1);
+        if (!configuredServices(snapshot.config).length) return openServiceSettings();
         const ticket = ++epoch;
         run.disabled = true;
         run.textContent = '检索中…';
@@ -262,9 +277,11 @@ export function mountLoreSensePanel(host, controller) {
         try {
             const res = await controller.onRunSandboxTest($('[data-query]').value);
             if (ticket === epoch) listHits(results, res, act((id, mute) => controller.onToggleMute(id, mute)));
+        } catch (error) {
+            if (ticket === epoch && error.name !== 'AbortError') throw error;
         } finally {
             run.disabled = false;
-            run.textContent = configuredServices(snapshot.config).length ? '试查' : '配置服务';
+            updateTrial();
         }
     });
     $('[data-query]').oninput = () => { epoch++; results.replaceChildren(); };
@@ -276,9 +293,9 @@ export function mountLoreSensePanel(host, controller) {
         const target = e.currentTarget;
         target.textContent = '取消';
         try {
-            const result = await controller.onBuildSkillMeta({ signal: build.signal,
+            const result = await controller.onBuildSkillMeta({ request: build,
                 onProgress: p => progress.textContent = p.bookName + ' ' + p.done + '/' + p.total });
-            progress.textContent = '新增 ' + result.totalBuilt + ' · 已有 ' +
+            progress.textContent = (result.aborted ? '已停止 · ' : '') + '新增 ' + result.totalBuilt + ' · 已有 ' +
                 (result.totalNative + result.totalCached) + ' · 失败 ' + result.totalFailed;
         } finally {
             build = null;
@@ -298,7 +315,7 @@ export function mountLoreSensePanel(host, controller) {
     }
     $('[data-backup]').append(button('导出快照', act(() => controller.onExportSnapshot())),
         upload('恢复快照', text => {
-            if (confirm('将覆盖同名本地书和对应的聊天记录，继续恢复？')) return controller.onImportSnapshot(text);
+            if (confirm('将覆盖同名本地书和对应的聊天记录，恢复的书需要重新勾选条目。继续恢复？')) return controller.onImportSnapshot(text);
         }));
     const shelf = $('[data-shelf]');
     const editor = $('[data-edit]');
@@ -392,34 +409,105 @@ export function mountLoreSensePanel(host, controller) {
     $('.ls-tools').append(button('新建', () => edit()), upload('导入 JSON', (t, n) => controller.onImportBookJson(t, n)),
         button('示例书', act(() => controller.onLoadDemoBook())), button('刷新', act(() => controller.onRefresh())));
     function renderShelf() {
-        const { books, config, mutedIds } = snapshot;
+        const { books, mutedIds } = snapshot;
         const term = filter.value.trim().toLowerCase();
+        const expanded = new Set([...shelf.querySelectorAll('[data-book][open]')].map(el => el.dataset.book));
         shelf.replaceChildren();
-        for (const b of books) {
+        const targets = books.map(book => ({
+            book, entries: !term || book.bookName.toLowerCase().includes(term) ? book.entries :
+                book.entries.filter(e => [e.title, ...e.keys, ...e.secondaryKeys, e.content].some(s => s.toLowerCase().includes(term))),
+        })).filter(t => !term || t.entries.length);
+        const updates = [];
+        const select = (scope, action) => {
+            controller.onSelectEntries(scope, action);
+            epoch++;
+            results.replaceChildren();
+            alert.textContent = '';
+            for (const update of updates) update();
+            updateTrial();
+        };
+        function bulkBar(scope, label, toggle = null) {
+            const bar = node('div', null, 'ls-bulk');
+            const count = node('span');
+            const available = scope.reduce((n, { book, entries }) =>
+                n + entries.filter(e => !book.blocked.has(e.uid)).length, 0);
+            const controls = node('div');
+            for (const [action, text] of [['select', '全选'], ['invert', '反选'], ['clear', '清空']]) {
+                const control = button(text, () => select(scope, action));
+                control.disabled = !available;
+                control.dataset.bulk = action;
+                controls.append(control);
+            }
+            bar.append(count, controls);
+            const update = () => {
+                let n = 0;
+                for (const { book, entries } of scope) {
+                    for (const entry of entries) if (isSelected(book, entry)) n++;
+                }
+                count.textContent = label + ' · 已选 ' + n + ' / ' + available;
+                if (toggle) {
+                    toggle.disabled = !available;
+                    toggle.checked = n > 0 && n === available;
+                    toggle.indeterminate = n > 0 && n < available;
+                }
+            };
+            updates.push(update);
+            update();
+            return bar;
+        }
+        if (targets.length) {
+            const allBooksBar = bulkBar(targets, term ? '搜索结果' : '全部可选');
+            allBooksBar.firstChild.setAttribute('aria-live', 'polite');
+            shelf.append(allBooksBar);
+        }
+        for (const target of targets) {
+            const { book: b, entries: matches } = target;
             const local = b.source === 'local';
-            const matches = !term || b.bookName.toLowerCase().includes(term) ? b.entries :
-                b.entries.filter(e => [e.title, ...e.keys, ...e.secondaryKeys, e.content].some(s => s.toLowerCase().includes(term)));
-            if (term && !matches.length) continue;
             const row = node('div', null, 'ls-book');
             const check = node('input');
             check.type = 'checkbox';
-            check.checked = config.enabledBookIds.includes(b.bookId);
-            check.setAttribute('aria-label', '检索 ' + b.bookName);
-            check.onchange = act(() => controller.onToggleBook(b.bookId, check.checked));
+            check.setAttribute('aria-label', b.bookName + (term ? ' 匹配条目全选' : ' 全书可选条目'));
+            check.onchange = () => select([target], check.checked ? 'select' : 'clear');
             const details = fold(b.bookName);
-            const skillCount = matches.filter(e => e.skillMeta).length;
-            details.firstChild.append(node('span', (local ? '本地' : '酒馆') + ' · ' + matches.length + ' 条' +
-                (skillCount ? ' · ' + skillCount + ' 条有摘要' : ''), 'ls-muted'));
-            const actions = node('div', null, 'ls-row');
+            details.dataset.book = b.bookId;
+            const meta = node('span', '', 'ls-muted');
+            details.firstChild.append(meta);
+            const skillCount = b.entries.filter(e => e.skillMeta).length;
+            const updateMeta = () => {
+                const total = b.entries.filter(e => isSelected(b, e)).length;
+                meta.textContent = (local ? '本地' : '酒馆') + ' · 已选 ' + total + ' / 共 ' + b.entries.length + ' 条' +
+                    (term ? ' · 匹配 ' + matches.length + ' 条' : skillCount ? ' · ' + skillCount + ' 条有摘要' : '');
+            };
+            updates.push(updateMeta);
+            updateMeta();
+            const actions = node('div', null, 'ls-actions');
             if (local) actions.append(button('新增条目', () => edit(b)), button('导出 JSON', () => download(b)),
                 button('移除', act(() => {
                     if (confirm('删除本地书「' + b.bookName + '」及其全部条目？')) return controller.onDeleteBook(b.bookId);
                 })));
             else actions.append(node('p', '请在酒馆世界书中编辑原书。', 'ls-muted'));
-            details.append(actions);
+            const bookBar = bulkBar([target], term ? '本书匹配' : '本书可选', check);
+            bookBar.hidden = targets.length === 1;
+            details.append(actions, bookBar);
+            const list = node('div', null, 'ls-entries');
+            details.append(list);
             const appendEntries = (start = 0) => {
                 for (const entry of matches.slice(start, start + 40)) {
-                    const item = fold((entry.disabled ? '已停用 · ' : entry.constant ? '常驻 · ' : '') + entry.title, 'ls-hit');
+                    const line = node('div', null, 'ls-entry');
+                    const blocked = b.blocked.get(entry.uid);
+                    const tick = node('input');
+                    tick.type = 'checkbox';
+                    tick.disabled = !!blocked;
+                    tick.dataset.uid = entry.uid;
+                    tick.setAttribute('aria-label', b.bookName + ' · ' + entry.title + ' #' + entry.uid);
+                    tick.onchange = () => select([{ book: b, entries: [entry] }], tick.checked ? 'select' : 'clear');
+                    const update = () => { tick.checked = isSelected(b, entry); };
+                    updates.push(update);
+                    update();
+                    const item = fold(entry.title, 'ls-entry-detail');
+                    const note = blocked || (entry.constant ? '常驻注入' :
+                        !local && (entry.sticky || entry.cooldown || entry.delay) ? '仅补充' : '');
+                    if (note) item.firstChild.append(node('span', note, 'ls-entry-note'));
                     item.ontoggle = () => {
                         if (!item.open || item.childElementCount > 1) return;
                         item.append(node('p', entry.keys.join('、') || '无主关键词', 'ls-muted'),
@@ -435,15 +523,16 @@ export function mountLoreSensePanel(host, controller) {
                         }
                         if (local) item.append(button('编辑', () => edit(b, entry)));
                     };
-                    details.append(item);
+                    line.append(tick, item);
+                    list.append(line);
                 }
-                if (matches.length > start + 40) details.append(button('显示更多', e => {
+                if (matches.length > start + 40) list.append(button('显示更多', e => {
                     e.target.remove();
                     appendEntries(start + 40);
                 }));
             };
-            details.ontoggle = () => { if (details.open && details.childElementCount === 2) appendEntries(); };
-            details.open = !!term;
+            details.ontoggle = () => { if (details.open && !list.childElementCount) appendEntries(); };
+            details.open = !!term || expanded.has(b.bookId);
             row.append(check, details);
             shelf.append(row);
         }
@@ -468,16 +557,7 @@ export function mountLoreSensePanel(host, controller) {
         epoch++;
         results.replaceChildren();
         const { config, books, canBridge } = data;
-        const selected = books.filter(b => config.enabledBookIds.includes(b.bookId));
-        const count = selected.reduce((sum, b) => sum + b.entries.filter(e => !e.disabled).length, 0);
-        $('[data-books]').textContent = selected.length ? selected.length + ' 本书 · ' + count + ' 条 ›' : '选择世界书 ›';
-        const [service] = configuredServices(config);
-        $('[data-mode]').textContent = (serviceLabels[service] || '未配置检索服务') + ' ›';
-        if (!run.disabled) run.textContent = service ? '试查' : '配置服务';
-        $('[data-query]').placeholder = selected.length === 1 && selected[0].bookName === '雾港编年史'
-            ? '试试「我摸了摸赤铜怀表。」' : '输入下一句，或留空使用当前对话';
-        $('[data-tip]').textContent = service
-            ? '试查会调用检索服务，可能产生费用' : '请先配置 Decision、重排或语言模型';
+        updateTrial();
         $('[data-enabled-label]').textContent = config.enabled ? '已启用' : '已暂停';
         all('[data-precision]').forEach(el => el.hidden = !canBridge);
         for (const input of all('[data-key]')) {

@@ -1,6 +1,6 @@
 {
   "name": "st-loresense",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Zero-vector, context-aware semantic worldbook trigger for SillyTavern (sibling project to LoreCodex)",
   "type": "module",
   "license": "MIT",
