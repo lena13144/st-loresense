@@ -1,7 +1,7 @@
 /**
  * LoreSense - Automated Test Suite (Zero External Dependencies, Node.js ESM)
  * Covers all 12 core scenarios across worldbook adapter, query builder,
- * retrieval engine (local/rerank/decision/hybrid/1-shot LLM), injector, and storage.
+ * retrieval engine (rerank/decision/1-shot LLM), injector, and storage.
  */
 
 import { registerRetrievalTests } from './retrieval.mjs';
@@ -132,7 +132,12 @@ test('Test 4: buildRpQuery 短句与代词自适应扩窗并展开实体', async
     assert.ok(q.cacheKey.startsWith('lsq_'));
 });
 
-test('Test 5: 纯本地模式 (local) 零 API 检索与 buildLinkGraph 2-hop 扩散', async () => {
+const gradedConfig = { mode: 'auto', decisionKey: 'test', singleQuestion: 'graded' };
+const gradeAll = score => async (_url, init) => createJsonResponse({
+    answers: Object.fromEntries(Object.keys(JSON.parse(init.body).questions).map(k => [k, { score }])),
+});
+
+test('Test 5: 关联提示传给 Decision，关键词与两层关联均服从模型评分', async () => {
     const parsed = parseWorldbookJson(DEMO_RAW, { bookId: 'demo' });
     const graph = buildLinkGraph(parsed.entries);
     const hop1 = (graph.get('demo:6') || []).map((e) => e.targetId);
@@ -148,15 +153,17 @@ test('Test 5: 纯本地模式 (local) 零 API 检索与 buildLinkGraph 2-hop 扩
     const res = await runSemanticWorldbookSearch({
         entries: parsed.entries,
         chatMessages: [{ is_user: true, name: '林雾', mes: '我低头摩挲着掌心的赤铜怀表，表盖微微发烫。' }],
-        config: { mode: 'local', enableLinkExpansion: true, maxHops: 2 },
-        fetchImpl: async () => { fetchCount++; throw new Error('should not call fetch'); },
+        config: { ...gradedConfig, enableLinkExpansion: true, maxHops: 2 },
+        fetchImpl: async (url, init) => {
+            fetchCount++;
+            return gradeAll(0)(url, init);
+        },
     });
-
-    assert.equal(fetchCount, 0);
-    const ids = res.selected.map((s) => s.id);
-    assert.ok(ids.includes('demo:6'), '直接命中赤铜怀表');
-    assert.ok(ids.includes('demo:7'), '1-hop 命中渡鸦邮局');
-    assert.ok(ids.includes('demo:8'), '2-hop 命中灰烬档案馆');
+    assert.equal(fetchCount, 1);
+    assert.deepEqual(res.selected, []);
+    for (const id of ['demo:7', 'demo:8']) {
+        assert.ok(res.dropped.find(c => c.id === id).sources.includes('two_hop'));
+    }
 });
 
 test('Test 6: 全量 Decision 模式——无关键词隐喻精准命中且保守 need 不会卡死相关条目', async () => {
@@ -275,7 +282,7 @@ test('Test 9: 互斥组 group 竞争仲裁、sticky 续期与 cooldown 冷却状
         entries: parsed.entries,
         chatMessages: [{ is_user: true, name: '林雾', mes: '白昼与午夜交替之际，暴雨封港，天边升起血月！' }],
         runtimeState: { chatId: 'c1', turnCounter: 0, stickyMap: {}, cooldownMap: {}, mutedIds: [] },
-        config: { mode: 'local' },
+        config: gradedConfig, fetchImpl: gradeAll(3),
     });
 
     const ids1 = t1.selected.map((s) => s.id);
@@ -289,7 +296,7 @@ test('Test 9: 互斥组 group 竞争仲裁、sticky 续期与 cooldown 冷却状
         entries: parsed.entries,
         chatMessages: [{ is_user: true, name: '林雾', mes: '头顶的血月依然悬在钟楼上方。' }],
         runtimeState: t1.nextRuntimeState,
-        config: { mode: 'local' },
+        config: gradedConfig, fetchImpl: gradeAll(0),
     });
 
     const ids2 = t2.selected.map((s) => s.id);
@@ -329,14 +336,14 @@ test('Test 10: 绝不截断单条正文，且不设死板条数上限', async ()
     assert.ok(formatted.text.includes('<loresense_worldbook>'));
 });
 
-test('Test 11: 超时熔断优雅退化至本地 + Swipe 0ms 缓存命中', async () => {
+test('Test 11: 超时且无备用服务时终止检索 + Swipe 0ms 缓存命中', async () => {
     const parsed = parseWorldbookJson(DEMO_RAW, { bookId: 'demo' });
     const slowFetch = (_url, init) => new Promise((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(new Error('Aborted due to timeout')));
     });
 
     clearSwipeCache();
-    const res1 = await runSemanticWorldbookSearch({
+    await assert.rejects(runSemanticWorldbookSearch({
         entries: parsed.entries,
         chatMessages: [{ is_user: true, name: '林雾', mes: '拔出霜鸣刃！' }],
         config: {
@@ -347,10 +354,7 @@ test('Test 11: 超时熔断优雅退化至本地 + Swipe 0ms 缓存命中', asyn
             timeoutMs: 220,
         },
         fetchImpl: slowFetch,
-    });
-
-    assert.equal(res1.modeUsed, 'local', '超时后必须优雅降级到本地模式');
-    assert.ok(res1.selected.some((s) => s.id === 'demo:1'), '降级后仍应靠本地关键词命中霜鸣刃');
+    }), /Decision 超时/);
 
     // Successful call populates Swipe cache; degraded timeout must NOT poison cache
     const okFetch = async () => ({
@@ -555,7 +559,7 @@ test('Test 16: Decision 非法字符串分数不得产生 NaN 穿透拦截，且
     const emptyRes = await runSemanticWorldbookSearch({
         entries: [{ id: 'local:0', title: '本地蓝灯', constant: true, content: '世界观基调', _bookSource: 'local' }],
         chatMessages: [],
-        config: { mode: 'local' },
+        config: gradedConfig, fetchImpl: gradeAll(0),
     });
     assert.equal(emptyRes.skipped, false, '存在蓝灯常驻条目时，空消息不应置 skipped=true 清空蓝灯');
     assert.equal(emptyRes.pinned.length, 1);
@@ -750,8 +754,8 @@ test('Test 20: SillyTavern 浏览器环境直连 CORS 失败自动回退 /proxy/
         assert.equal(calls.length, 3);
         assert.ok(calls[2].url.startsWith('/proxy/'));
 
-        // 未开启 enableCorsProxy (/proxy/ 返回 404) 时优雅降级并明确提示
-        const resDisabled = await runSemanticWorldbookSearch({
+        // Surface the proxy error without attempting to select entries.
+        await assert.rejects(runSemanticWorldbookSearch({
             entries,
             chatMessages: [{ role: 'user', name: '指挥官', content: '可露凯整备' }],
             config: { ...cfg, decisionBase: 'https://cors-disabled.example.com/v1/decisions' },
@@ -759,9 +763,7 @@ test('Test 20: SillyTavern 浏览器环境直连 CORS 失败自动回退 /proxy/
                 if (String(url).startsWith('https://')) throw new TypeError('Failed to fetch');
                 return { ok: false, status: 404, clone() { return this; }, text: async () => 'Not Found' };
             },
-        });
-        assert.equal(resDisabled.modeUsed, 'local');
-        assert.ok(String(resDisabled.trace.fallbackNote || '').includes('enableCorsProxy'));
+        }), /enableCorsProxy/);
     } finally {
         if (origWindow === undefined) delete globalThis.window; else globalThis.window = origWindow;
         if (origLocation === undefined) delete globalThis.location; else globalThis.location = origLocation;
@@ -798,17 +800,13 @@ test('Test 21: 收紧关键词检测——不扫 speaker 名字、关键词字�
     });
     assert.equal(resDec.selected.length, 0, '关键词字面误撞但 Decision 判无关时应被拦截');
 
-    // 3) Local mode: single accidental bigram overlap must not scale BM25 to 1.0 and falsely trigger
+    // 3) A single accidental bigram should not seed graph expansion.
     const noiseEntries = [
         { id: 'n:1', uid: '1', title: '古堡秘史', keys: ['吸血鬼'], content: '我们曾经在这里建立防线。' },
         { id: 'n:2', uid: '2', title: '星际航图', keys: ['跃迁引擎'], content: '银河系边缘的废弃空间站。' },
     ];
-    const resLocal = await runSemanticWorldbookSearch({
-        entries: noiseEntries,
-        chatMessages: [{ is_user: true, name: '林雾', mes: '我们去吃饭吧。' }],
-        config: { mode: 'local', bypassCache: true },
-    });
-    assert.equal(resLocal.selected.length, 0, '仅偶发单个双字词重合不应在本地模式误触发');
+    const noise = computeBm25Scores(noiseEntries, '我们去吃饭吧。');
+    assert.ok((noise.get('n:1') ?? 0) < 0.72);
 });
 
 test('Test 22: 默认不限字数/不限时、第一阶段摘要宽召回与二阶段原文确认', async () => {

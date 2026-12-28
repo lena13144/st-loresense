@@ -2,14 +2,16 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LoreSense · 本地检索预览</title>
-<link rel="stylesheet" href="../style.css">
+<title>LoreSense · 世界书检索预览</title>
+<link rel="stylesheet" href="../style.css?v=0.2.6">
 <style>
   :root { color-scheme: dark; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
-  body { margin: 0; background: #101615; color: #e4eae9; }
-  main { max-width: 440px; margin: 5vh auto; background: #192120; border: 1px solid #2d3937; padding: 12px 18px; border-radius: 14px; }
-  @media(max-width: 500px) { main { margin: 0; padding: 10px 14px; border: 0; border-radius: 0; min-height: 100dvh; } }
+  body { min-height: 100dvh; margin: 0; padding: clamp(18px, 5vw, 54px); background: radial-gradient(circle at 82% 4%, #283650 0, #151922 28%, #0b0d12 64%); color: #f1f2f4; }
+  html[data-loresense-theme="light"] body { background: radial-gradient(circle at 82% 4%, #fff8e9 0, #f4f1ea 30%, #e8e4dc 70%); color: #202632; }
+  html[data-loresense-theme="follow"] body { background: radial-gradient(circle at 82% 4%, #283650 0, #151922 28%, #0b0d12 64%); color: #f1f2f4; }
+  main { max-width: 820px; margin: 0 auto; }
+  @media(max-width: 600px) { body { padding: 0; } }
 </style>
 <main id="extensions_settings"></main>
-<script type="module" src="../index.js"></script>
+<script type="module" src="../index.js?v=0.2.6"></script>
 </html>

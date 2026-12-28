@@ -43,7 +43,6 @@ for (const [mes, wanted, omit] of suite) {
     n++;
     const params = { entries, chatMessages: [{ is_user: true, mes }] };
     const lexical = entries.filter(e => !e.constant && matchEntryLexical(e, mes).matched).map(e => +e.uid);
-    const local = pure ? undefined : (await runSemanticWorldbookSearch({ ...params, config: { mode: 'local', bypassCache: true } })).selected.map(c => +c.entry.uid);
     const calls = [];
     const fetchImpl = async (url, init) => {
         if (url !== endpoint) throw Error('Unexpected endpoint');
@@ -84,6 +83,9 @@ for (const [mes, wanted, omit] of suite) {
     try {
         console.warn = () => {};
         result = await runSemanticWorldbookSearch({ ...params, config, fetchImpl });
+    } catch (error) {
+        log({ mes, omit, complete: false, calls, error: error.message });
+        throw error;
     } finally { console.warn = warn; }
     const graded = [...result.selected, ...result.dropped].filter(c => Number.isFinite(c.scores?.activation));
     if (pure && graded.some(c => c.bm25Score > 0 || c.sources.includes('two_hop') || c.provenance)) throw Error('Unexpected local evidence');
@@ -94,7 +96,7 @@ for (const [mes, wanted, omit] of suite) {
         graded.length === expected.length && expected.every(e => graded.some(c => c.id === e.id));
     const predicted = complete ? result.selected.map(c => +c.entry.uid) : null;
     const scores = Object.fromEntries(graded.map(c => [c.entry.uid, c.score]));
-    const row = { mes, omit, wanted: probe ? undefined : wanted, lexical, local, predicted, scores, complete, calls, ms: result.tookMs,
+    const row = { mes, omit, wanted: probe ? undefined : wanted, lexical, predicted, scores, complete, calls, ms: result.tookMs,
         strategy: result.trace.strategyUsed, crossfireRan: result.trace.crossfireRan, crossfirePoolSize: result.trace.crossfirePoolSize };
     log(row);
     console.log(JSON.stringify(!complete || n === 1 ? row : { mes, predicted, wanted, ms: result.tookMs }));

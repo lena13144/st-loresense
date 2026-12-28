@@ -1,7 +1,7 @@
 import { exportWorldbookJson } from '../engine/worldbook_adapter.js';
 import { normalizeAliases } from '../engine/query_builder.js';
+import { configuredServices, serviceLabels } from '../engine/retrieval_engine.js';
 
-const modes = { auto: '自动', local: '本地', decision: 'Decision', llm: '语言模型', rerank: '重排' };
 function node(tag, text, className) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;
@@ -31,9 +31,9 @@ function listHits(container, result, mute) {
     if (fallbackNote) container.append(node('p', fallbackNote, 'ls-warn'));
     if (result.trace?.heldSkipped) container.append(node('p', '已跳过 ' + result.trace.heldSkipped +
         ' 条有变动或当前不可用的资料。关闭持续复用可在下轮重新检索。', 'ls-warn'));
-    const line = node('div', null, 'ls-row');
+    const line = node('div', null, 'ls-statline');
     line.append(node('strong', (confirmed ? '已采用 ' : '推荐 ') + hits.length + ' 条'),
-        node('span', modes[modeUsed] + ' · ' + (result.trace?.strategyUsed === 'hold' ? '已复用' : reused ? '缓存' : tookMs + ' ms'), 'ls-muted'));
+        node('span', serviceLabels[modeUsed] + ' · ' + (result.trace?.strategyUsed === 'hold' ? '已复用' : reused ? '缓存' : tookMs + ' ms'), 'ls-muted'));
     container.append(line, node('p', '关键词 ' + selected.filter(h => h.isExplicit).length +
         ' · 补充 ' + extra + ' · 延续 ' + selected.filter(h => !h.isExplicit && h.isSticky).length +
         ' · 常驻 ' + pinned.length + ' · ' + chars + ' 字', 'ls-muted'));
@@ -104,34 +104,50 @@ export function mountStatusCapsule(host, controller) {
 export function mountLoreSensePanel(host, controller) {
     const root = node('section', null, 'ls-app ls-panel');
     root.innerHTML = `
-        <header class="ls-row">
-          <strong><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M14 7Q8 3 2 5v17q6-2 12 2 6-4 12-2V5q-6-2-12 2v17M6 10l4 1m-4 3 4 1m8-4 4-1m-4 5 4-1"/></svg>LoreSense</strong>
-          <label class="ls-switch"><span></span><input type="checkbox" data-key="enabled" aria-label="启用 LoreSense"></label>
+        <header class="ls-row ls-header">
+          <div class="ls-brand"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M14 7Q8 3 2 5v17q6-2 12 2 6-4 12-2V5q-6-2-12 2v17M6 10l4 1m-4 3 4 1m8-4 4-1m-4 5 4-1"/></svg><div class="ls-brand-copy"><strong>LoreSense</strong><span>语境世界书</span></div></div>
+          <label class="ls-switch"><span data-enabled-label></span><input type="checkbox" data-key="enabled" aria-label="启用 LoreSense"></label>
         </header>
         <nav aria-label="世界书"><button type="button">试查</button><button type="button">书架</button><button type="button">设置</button></nav>
         <div role="alert" class="ls-warn"></div>
         <section data-page>
-          <div class="ls-row"><button type="button" data-books></button><button type="button" data-mode></button></div>
-          <label><input type="checkbox" data-hold> 本聊天持续复用</label>
+          <div class="ls-page-heading"><div><h2>试查当前语境</h2><p>先看会被召回的资料，再决定是否发送下一句。</p></div></div>
+          <div class="ls-context-row"><button type="button" class="ls-context-select" data-books></button><button type="button" class="ls-context-select" data-mode></button></div>
+          <label class="ls-hold-control"><input type="checkbox" data-hold> 本聊天持续复用</label>
           <p class="ls-muted" data-hold-note></p>
           <textarea rows="3" data-query aria-label="试查文本" placeholder="输入下一句，或留空使用当前对话"></textarea>
           <div class="ls-row"><span class="ls-muted" data-tip></span><button type="button" class="ls-primary" data-run>试查</button></div>
           <div data-results aria-live="polite"></div>
         </section>
         <section data-page hidden>
-          <div class="ls-row ls-tools"></div>
+          <div class="ls-page-heading"><div><h2>书架</h2><p>管理已接入的世界书，展开条目查看原文与检索摘要。</p></div></div>
+          <div class="ls-tools"></div>
           <input type="search" data-filter placeholder="搜索书名、关键词或正文" aria-label="搜索书架">
           <div data-shelf></div>
           <div data-edit></div>
           <div data-muted></div>
         </section>
         <section data-page hidden>
+          <div class="ls-page-heading"><div><h2>设置</h2><p>配置检索服务，选择哪些世界书条目交给酒馆。</p></div></div>
+          <label>界面主题<select data-key="theme">
+            <option value="follow">跟随酒馆主题</option><option value="dark">深色</option><option value="light">浅色</option>
+          </select></label>
           <label>检索方式<select data-key="mode">
-            <option value="local">仅本地</option><option value="auto">自动选择已配置的服务</option>
-            <option value="decision">Decision 优先</option><option value="llm">语言模型优先</option>
+            <option value="auto">自动选择已配置的服务</option>
+            <option value="decision">Decision 优先</option><option value="llm">仅语言模型</option>
             <option value="rerank">重排优先</option>
           </select></label>
-          <p data-network class="ls-muted">在线检索会发送近期对话、场景注记和条目扫描卡。开启角色语境后还会标出本轮回复角色名。失败时可转用其他已配置服务，最后回到本地。</p>
+          <p class="ls-muted">检索会向所选服务发送近期对话、场景注记和条目扫描卡。自动模式依次尝试已配置的 Decision、重排和语言模型。全部失败时跳过本轮，酒馆照常扫描。</p>
+          <details data-service><summary>检索服务</summary>
+            <p class="ls-muted">密钥随酒馆设置保存。仅填写你信任的服务。多把 Decision 密钥用空格或逗号分隔。</p>
+            <div data-api></div>
+            <div class="ls-grid">
+              <label>触发阈值<input data-key="decisionThreshold" type="number" min="0" max="1" step="0.01"></label>
+              <label>超时（毫秒）<input data-key="timeoutMs" type="number" min="0"></label>
+            </div>
+            <label><input type="checkbox" data-key="crossfire"> 二阶段原文确认</label>
+            <p class="ls-muted">默认只用 Skill 初筛。手动打开后，约 0.4 分以上的候选再读取原文确认。没有 Skill 的条目始终直接读取正文。</p>
+          </details>
           <label data-precision><input type="checkbox" data-key="precision"> 接管原生普通绿灯</label>
           <p class="ls-muted" data-precision>默认仅补充。接管后，未推荐的普通绿灯将跳过本轮扫描。常驻、时效和特殊规则仍由酒馆处理。</p>
           <label><input type="checkbox" data-key="reduceNoise"> 减少共用关键词和密集关联误触</label>
@@ -147,16 +163,6 @@ export function mountLoreSensePanel(host, controller) {
           <p class="ls-muted">字数上限填 0 表示不限。原生书沿用酒馆的预算和位置。</p>
           <details><summary>别名</summary>
             <label>每行一组，第一项为标题或关键词<textarea data-aliases rows="3" placeholder="赤铜怀表 | 老铜表 | 怀中钟"></textarea></label>
-          </details>
-          <details><summary>在线检索</summary>
-            <p class="ls-muted">密钥随酒馆设置保存。仅填写你信任的服务。多把 Decision 密钥用空格或逗号分隔。</p>
-            <div data-api></div>
-            <div class="ls-grid">
-              <label>触发阈值<input data-key="decisionThreshold" type="number" min="0" max="1" step="0.01"></label>
-              <label>超时（毫秒）<input data-key="timeoutMs" type="number" min="0"></label>
-            </div>
-            <label><input type="checkbox" data-key="crossfire"> 二阶段原文确认</label>
-            <p class="ls-muted">默认只用 Skill 初筛。手动打开后，约 0.4 分以上的候选再读取原文确认。没有 Skill 的条目始终直接读取正文。</p>
           </details>
           <details><summary>检索摘要 · Skill</summary>
             <label><input type="checkbox" data-key="compactSkill"> Decision 使用自然语言摘要</label>
@@ -181,6 +187,12 @@ export function mountLoreSensePanel(host, controller) {
         alert.textContent = '';
         try { await fn(...args); } catch (error) { alert.textContent = error.message; }
     };
+    function applyTheme(theme) {
+        const mode = ['follow', 'dark', 'light'].includes(theme) ? theme : 'follow';
+        root.dataset.theme = mode;
+        root.style.colorScheme = mode === 'follow' ? '' : mode;
+        document.documentElement.dataset.loresenseTheme = mode;
+    }
     function show(i) {
         all('nav button').forEach((b, j) => b.setAttribute('aria-pressed', i === j));
         all('[data-page]').forEach((p, j) => p.hidden = j !== i);
@@ -188,7 +200,17 @@ export function mountLoreSensePanel(host, controller) {
     }
     all('nav button').forEach((b, i) => b.onclick = () => show(i));
     $('[data-books]').onclick = () => show(1);
-    $('[data-mode]').onclick = () => show(2);
+    function openServiceSettings() {
+        show(2);
+        const section = $('[data-service]');
+        section.open = true;
+        const config = snapshot?.config || {};
+        const tier = Object.hasOwn(serviceLabels, config.mode) ? config.mode : configuredServices(config)[0] || 'decision';
+        const field = $('[data-key="' + tier + 'Base"]');
+        field.closest('details').open = true;
+        field.focus();
+    }
+    $('[data-mode]').onclick = openServiceSettings;
     const hold = $('[data-hold]');
     function syncHold(enabled, ready) {
         hold.checked = !!enabled;
@@ -205,7 +227,7 @@ export function mountLoreSensePanel(host, controller) {
     });
     show(0);
 
-    for (const [key, name] of [['decision', 'Decision'], ['rerank', '重排'], ['llm', '语言模型']]) {
+    for (const [key, name] of Object.entries(serviceLabels)) {
         const box = fold(name);
         for (const [suffix, label] of [['Base', '接口地址'], ['Model', '模型'], ['Key', '密钥']]) {
             const field = node('label', label);
@@ -232,6 +254,7 @@ export function mountLoreSensePanel(host, controller) {
         .map(line => line.split('|').map(s => s.trim()).filter(Boolean)).filter(row => row.length > 1) }));
     const run = $('[data-run]');
     run.onclick = act(async () => {
+        if (!configuredServices(snapshot?.config).length) return openServiceSettings();
         const ticket = ++epoch;
         run.disabled = true;
         run.textContent = '检索中…';
@@ -241,7 +264,7 @@ export function mountLoreSensePanel(host, controller) {
             if (ticket === epoch) listHits(results, res, act((id, mute) => controller.onToggleMute(id, mute)));
         } finally {
             run.disabled = false;
-            run.textContent = '试查';
+            run.textContent = configuredServices(snapshot.config).length ? '试查' : '配置服务';
         }
     });
     $('[data-query]').oninput = () => { epoch++; results.replaceChildren(); };
@@ -441,18 +464,21 @@ export function mountLoreSensePanel(host, controller) {
     return { syncHold, sync(data) {
         syncHold(data.holdReuse, data.hasAnchor);
         snapshot = data;
+        applyTheme(data.config.theme);
         epoch++;
         results.replaceChildren();
         const { config, books, canBridge } = data;
         const selected = books.filter(b => config.enabledBookIds.includes(b.bookId));
         const count = selected.reduce((sum, b) => sum + b.entries.filter(e => !e.disabled).length, 0);
         $('[data-books]').textContent = selected.length ? selected.length + ' 本书 · ' + count + ' 条 ›' : '选择世界书 ›';
-        $('[data-mode]').textContent = modes[config.mode] + ' ›';
+        const [service] = configuredServices(config);
+        $('[data-mode]').textContent = (serviceLabels[service] || '未配置检索服务') + ' ›';
+        if (!run.disabled) run.textContent = service ? '试查' : '配置服务';
         $('[data-query]').placeholder = selected.length === 1 && selected[0].bookName === '雾港编年史'
             ? '试试「我摸了摸赤铜怀表。」' : '输入下一句，或留空使用当前对话';
-        $('[data-tip]').textContent = config.mode === 'local' ? '仅预览，不写入聊天' : '试查可能调用在线服务';
-        $('.ls-switch span').textContent = config.enabled ? '已启用' : '已暂停';
-        $('[data-network]').hidden = config.mode === 'local';
+        $('[data-tip]').textContent = service
+            ? '试查会调用检索服务，可能产生费用' : '请先配置 Decision、重排或语言模型';
+        $('[data-enabled-label]').textContent = config.enabled ? '已启用' : '已暂停';
         all('[data-precision]').forEach(el => el.hidden = !canBridge);
         for (const input of all('[data-key]')) {
             const value = config[input.dataset.key];

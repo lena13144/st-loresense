@@ -2,14 +2,19 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { generateWorldbookSkillMeta, mergeCachedSkillMeta, computeEntrySkillHash } from '../engine/skill_builder.js';
 import { parseWorldbookJson, exportWorldbookJson, matchEntryLexical, buildScanCardText } from '../engine/worldbook_adapter.js';
-import { runSemanticWorldbookSearch, clearSwipeCache, requestDecisionApi } from '../engine/retrieval_engine.js';
+import { runSemanticWorldbookSearch, clearSwipeCache, requestDecisionApi, configuredServices } from '../engine/retrieval_engine.js';
 import { canManage, nativeBooks, planNativeScan, withNativeOutcome } from '../engine/native.js';
 import { idbGetChatRuntimeState, idbSaveChatRuntimeState } from '../engine/storage.js';
 
 const parse = entries => parseWorldbookJson({ entries }, { bookId: 'book' }).entries;
+// Score all eligible entries equally unless the test supplies its own provider.
+const uniformDecision = async (_url, init) => Response.json({
+    answers: Object.fromEntries(Object.keys(JSON.parse(init.body).questions).map(key => [key, { score: 3 }])),
+});
 const query = (entries, mes, config = {}, params = {}) => runSemanticWorldbookSearch({
     entries, chatMessages: [].concat(mes).map(m => ({ is_user: true, mes: m })),
-    config: { mode: 'local', bypassCache: true, ...config }, ...params,
+    config: { mode: 'auto', decisionKey: 'test', singleQuestion: 'graded', bypassCache: true, ...config },
+    fetchImpl: uniformDecision, ...params,
 });
 const ids = res => res.selected.map(hit => hit.entry.uid);
 
@@ -26,6 +31,50 @@ export function registerRetrievalTests(test) {
                 .map((key,i) => [key, { score: 3 * values[i] }])) });
         }};
     }
+    test('没有服务或传入已移除的模式时，拒绝检索且不发送数据', async () => {
+        let calls = 0;
+        const entries = parse([{ key: ['港口'], content: '信件' }, { constant: true, content: '常驻' }]);
+        for (const config of [{}, { mode: 'auto' }, { mode: 'local', decisionKey: 'stored' },
+            { mode: 'llm', decisionKey: 'stored' }, { mode: 'rerank', rerankBase: 'https://example.invalid' }]) {
+            await assert.rejects(runSemanticWorldbookSearch({ entries, config, chatMessages: [{is_user:true,mes:'港口'}],
+                fetchImpl: async () => { calls++; } }), /配置可用的服务/);
+        }
+        assert.equal(calls, 0);
+    });
+    test('只切换到已配置的服务，全部失败时不返回关键词命中', async () => {
+        const entries = parse([{ key: ['港口'], content: '信件' }]);
+        const cfg = { ...remote, mode: 'auto', rerankBase: 'https://rank.invalid', rerankKey: 'fake',
+            rerankModel: 'r', llmBase: 'https://chat.invalid', llmKey: 'fake' };
+        assert.deepEqual(configuredServices(cfg), ['decision','rerank','llm']);
+        const calls = [];
+        const fail = async url => { calls.push(new URL(url).hostname); return new Response('service unavailable', { status: 503 }); };
+        await assert.rejects(query(entries, '港口', cfg, { fetchImpl: fail }), /Decision.*重排.*语言模型.*跳过/);
+        // Each gateway error is retried once before switching services.
+        assert.deepEqual(calls, ['example.invalid', 'example.invalid', 'rank.invalid', 'rank.invalid', 'chat.invalid', 'chat.invalid']);
+        const ok = await query(entries, '港口', cfg, { fetchImpl: async url =>
+            url.includes('rank.invalid') ? Response.json({results:[{index:0,relevance_score:0.9}]}) : fail(url) });
+        assert.equal(ok.modeUsed, 'rerank');
+        assert.match(ok.fallbackNote, /Decision.*重排/);
+        assert.deepEqual(ids(ok), ['0']);
+    });
+    test('升级不复用旧本地结果，保留本局屏蔽', async () => {
+        const entries = parse([{ key: ['湖'], content: '蓝色' }]);
+        const legacy = { holdReuse:true, mutedIds:['other:1'], stickyMap:{'book:0':5}, cooldownMap:{'book:1':2},
+            reuseAnchor:{ chatId:'old', mode:'local', hits:[{id:'book:0',score:1}] } };
+        await idbSaveChatRuntimeState('old', legacy);
+        const saved = await idbGetChatRuntimeState('old');
+        assert.equal(saved.reuseAnchor, null);
+        assert.equal(saved.holdReuse, false);
+        assert.deepEqual(saved.stickyMap, {});
+        assert.deepEqual(saved.cooldownMap, {});
+        assert.deepEqual(saved.mutedIds,['other:1']);
+        const model = recorder([0]);
+        const result = await query(entries,'湖',remote,{ runtimeState:{ ...legacy, stickyMap:{} },
+            context:{chatId:'old'},fetchImpl:model.fetchImpl });
+        assert.equal(result.modeUsed,'decision');
+        assert.deepEqual(ids(result),[]);
+        assert.equal(model.calls.length,1);
+    });
     test('本聊天持续复用跨回合、重抽和状态重载，试查与关闭重新打分', async () => {
         clearSwipeCache();
         const entries = parse([{ uid: 10, key: ['龙'], content: '红色' }, { uid: 11, key: ['湖'], content: '蓝色' }]);
@@ -97,7 +146,7 @@ export function registerRetrievalTests(test) {
             assert.deepEqual(ids(await run([0.2,0.1])), []);
         }
     });
-    test('连续闲聊按回复人找档案，不带入同名旧剧情，切换角色与试查均重新判断', async () => {
+    test('回复者档案作为线索，角色名不绕过作者条件或模型评分', async () => {
         clearSwipeCache();
         const entries = parse([
             { uid: 1, comment:'人物｜星澜', key:['星澜'], content:'姓名：星澜\n说话很轻。' },
@@ -110,16 +159,19 @@ export function registerRetrievalTests(test) {
         const chatMessages = [{is_user:false,name:'星澜',mes:'茶快凉了。'},{is_user:true,mes:'嗯。'}];
         const run=(charName,opts={}) => query(entries,'',{bypassCache:false,...opts},
             {chatMessages,context:{charName,chatId:'panel'}});
+        const speakerIds = res => ids({ selected: res.selected.filter(h => h.sources.includes('speaker')) });
         const a=await run('星澜');
-        assert.deepEqual(ids(a), ['1']);
-        assert.equal(a.selected[0].isExplicit,false);
-        assert.deepEqual(ids(await run('星澜',{mutedIds:['book:1']})),[]);
-        assert.deepEqual(ids(await run('星澜',{roleContext:false})),[]);
-        assert.deepEqual(ids(await run('余弦')),['3']);
-        assert.deepEqual(ids(await run('小星',{aliases:[['星澜','小星']]})),['1']);
-        assert.deepEqual(ids(await run('旁白')),[]);
-        chatMessages.push({is_user:false,name:'余弦',mes:'想起了离开故乡后在驿站重逢的那天。'},{is_user:true,mes:'你还记得？'});
-        assert(ids(await run('星澜')).includes('2'));
+        assert.deepEqual(speakerIds(a), ['1']);
+        assert(a.selected.every(hit => !hit.isExplicit));
+        assert(!ids(a).some(id => id === '4' || id === '5'));
+        assert.deepEqual(speakerIds(await run('星澜',{mutedIds:['book:1']})),[]);
+        assert.deepEqual(speakerIds(await run('星澜',{roleContext:false})),[]);
+        assert.deepEqual(speakerIds(await run('余弦')),['3']);
+        assert.deepEqual(speakerIds(await run('小星',{aliases:[['星澜','小星']]})),['1']);
+        assert.deepEqual(speakerIds(await run('旁白')),[]);
+        const veto = await query(entries,'',remote,{chatMessages,context:{charName:'星澜'},
+            fetchImpl:recorder([0,0,0,0]).fetchImpl});
+        assert.deepEqual(ids(veto),[]);
     });
     test('语义请求区分本轮回复者、前一位说话人和用户，首轮也能标明角色', async () => {
         const entries=parse([{key:['日记'],content:'一页纸'}]);
@@ -148,10 +200,11 @@ export function registerRetrievalTests(test) {
         const scene=(name,mes,opts={},extra={}) => query(entries,'',{maxHops:0,...opts},{
             context:{charName:'明川'},chatMessages:[{name,mes:'坐一会儿吧。'},{is_user:true,mes}],...extra});
         const text='喜欢靠窗听雨，手里总捧着热茶。';
-        assert.deepEqual(ids(await scene('明川',text)),['0']);
-        assert(ids(await scene('云舟',text)).includes('1'));
-        assert(ids(await scene('明川','云舟也'+text)).includes('1'));
-        assert(ids(await scene('明川',text,{reduceNoise:false})).includes('1'));
+        const evidence = res => res.selected.find(h => h.entry.uid === '1').bm25Score;
+        assert.equal(evidence(await scene('明川',text)),0);
+        assert(evidence(await scene('云舟',text)) > 0);
+        assert(evidence(await scene('明川','云舟也'+text)) > 0);
+        assert(evidence(await scene('明川',text,{reduceNoise:false})) > 0);
         assert.deepEqual(ids(await scene('明川',text,remote,{fetchImpl:recorder([0.1,0.95]).fetchImpl})),['1']);
     });
     test('JSON 字典 UID、书级扩展、空继承值和 V2 位置可往返', () => {
@@ -180,9 +233,10 @@ export function registerRetrievalTests(test) {
         ]);
         const res = await query(entries, '', { aliases: [['赤铜怀表', '旧铜钟']] },
             { chatMessages: [{ name: '裴清', mes: '旧铜钟响起，雪层断裂。' }] });
-        assert.deepEqual(ids(res), ['0', '1']);
-        assert.match(res.selected[0].reason, /别名/);
-        assert.match(res.selected[1].reason, /线索/);
+        assert.deepEqual(res.selected.filter(c=>c.sources.includes('clue')).map(c=>c.entry.uid), ['0','1']);
+        assert.match(res.selected[0].provenance, /别名/);
+        assert.match(res.selected[1].provenance, /线索/);
+        assert.ok(res.selected.every(c => !c.isExplicit));
     });
 
     test('四种副关键词、正则、大小写和全词限制在发送扫描卡前生效', async () => {
@@ -203,7 +257,8 @@ export function registerRetrievalTests(test) {
 
     test('条目深度分别约束本地匹配、远程上下文与缓存', async () => {
         const entries = parse([1, 3, 0].map(scanDepth => ({ key: ['城门'], content: '守卫' + scanDepth, scanDepth })));
-        assert.deepEqual(ids(await query(entries, ['城门', '请进'])), ['1']);
+        const matches = result => result.selected.filter(c => c.isExplicit).map(c => c.entry.uid);
+        assert.deepEqual(matches(await query(entries, ['城门', '请进'])), ['1']);
         const inputs = [];
         await query(entries, ['前文秘密', '请进'], { mode: 'decision', singleQuestion: 'graded', decisionKey: 'mock' },
             { fetchImpl: async (_, init) => {
@@ -218,7 +273,7 @@ export function registerRetrievalTests(test) {
         await query(entries, ['城门', '请进'], { bypassCache: false });
         const changed = await query(entries, ['别处', '请进'], { bypassCache: false });
         assert.equal(changed.reused, false);
-        assert.deepEqual(ids(changed), []);
+        assert.deepEqual(matches(changed), []);
     });
 
     test('预算跳过整条、正文去重，未注入条目不启动冷却', async () => {
@@ -239,8 +294,11 @@ export function registerRetrievalTests(test) {
             { key: ['怀表'], content: '坏表', probability: 0 },
             ...Array.from({ length: 100 }, (_, i) => ({ key: ['稀有名称' + i], content: '无' + i })),
         ]);
-        assert.deepEqual(ids(await query(entries, '怀表')), ['0']);
-        assert.deepEqual(ids(await query(entries, '线索呢？')), []);
+        const hit = await query(entries, '怀表');
+        assert.ok(!ids(hit).includes('2'));
+        assert.ok(hit.selected.find(c=>c.entry.uid==='0').isExplicit);
+        assert.ok(!hit.selected.find(c=>c.entry.uid==='1').sources.includes('two_hop'));
+        assert.ok((await query(entries, '线索呢？')).selected.every(c=>!c.isExplicit));
     });
 
     test('原生条目按书及 UID 隔离，时效、组和概率交还 ST，常驻不重复', async () => {
@@ -279,31 +337,34 @@ export function registerRetrievalTests(test) {
         }
     });
 
-    test('大书同名章节只保留人物档案，具体情节仍可命中，可以关闭降噪', async () => {
+    test('共用关键词不扩大关联提示，模型仍可主动选中同名章节', async () => {
         const entries = parse(Array.from({ length: 48 }, (_, i) => ({
             comment: i === 0 ? '领航员' : '航行记录' + i,
             key: ['领航员', '港区' + i + '号'],
-            content: i === 0 ? '见过东区船坞和三位水手。' : '领航员与水手记录' + i,
-        })));
-        assert.deepEqual(ids(await query(entries, '领航员在哪里？')), ['0']);
-        assert.deepEqual(ids(await query(entries, '领航员到了港区21号')), ['0', '21']);
-        assert.equal(ids(await query(entries, '领航员在哪里？', { reduceNoise: false })).length, 48);
-        assert.deepEqual(ids(await query(entries, '那今天吃什么？')), []);
+            content: i === 21 ? '领航员与「秘密航线」' : '领航员与水手记录' + i,
+        })).concat({ comment:'秘密航线', key:['秘密航线'], content:'海图' }));
+        const linked = r => r.selected.find(c=>c.entry.uid==='48').sources.includes('two_hop');
+        assert.equal(linked(await query(entries, '领航员在哪里？')), false);
+        assert.equal(linked(await query(entries, '领航员到了港区21号')), true);
+        assert.equal(linked(await query(entries, '领航员在哪里？', { reduceNoise:false })), true);
+        const scores = entries.map((_,i)=>i===21 ? 0.95 : 0.1);
+        const res = await query(entries, '领航员在哪里？', {decisionBatchSize:64}, {fetchImpl:recorder(scores).fetchImpl});
+        assert.deepEqual(ids(res),['21']);
     });
 
-    test('关键词专用条目拒绝正文召回，最新一句的关键词优先消耗预算', async () => {
+    test('关键词专用条目拒绝正文召回，其他条目按服务评分消耗预算', async () => {
         const entries = parse([
             { key: ['守卫'], content: '绕过南门哨卡', extensions: { loresense: { keywordOnly: true } } },
             { key: ['旧港'], content: '上一幕', order: 999 },
             { key: ['灯塔'], content: '新场景', order: 1 },
         ]);
-        assert.deepEqual(ids(await query(entries, '绕过南门哨卡')), []);
+        assert.ok(!ids(await query(entries, '绕过南门哨卡')).includes('0'));
         let requests = 0;
         const explicit = await query([entries[0]], '守卫', { mode: 'decision', decisionKey: 'mock' },
             { fetchImpl: () => { requests++; throw new Error('unexpected'); } });
         assert.equal(requests, 0);
         assert.deepEqual(ids(explicit), ['0']);
-        assert.deepEqual(ids(await query(entries, ['旧港', '灯塔'], { maxTotalChars: 3 })), ['2']);
+        assert.deepEqual(ids(await query(entries, ['旧港', '灯塔'], { maxTotalChars: 3 }, { fetchImpl:recorder([0.7,0.95]).fetchImpl })), ['2']);
     });
 
     test('Gemini 2 每分钟输入额度耗尽时整批换 Key，真正的单次上限仍可拆批', async () => {

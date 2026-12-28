@@ -154,14 +154,18 @@ function defaultRuntimeState(chatId) {
 export async function idbGetChatRuntimeState(chatId) {
     const id = String(chatId || 'default');
     const db = await openDb();
-    if (!db) {
-        return memStore.runtime.has(id)
-            ? deepClone(memStore.runtime.get(id))
-            : defaultRuntimeState(id);
+    const item = db
+        ? await reqToPromise(db.transaction(STORE_RUNTIME, 'readonly').objectStore(STORE_RUNTIME).get(id))
+        : memStore.runtime.has(id) ? deepClone(memStore.runtime.get(id)) : null;
+    const state = { ...defaultRuntimeState(id), ...item };
+    if (state.reuseAnchor?.mode === 'local') {
+        state.reuseAnchor = null;
+        state.holdReuse = false;
+        state.stickyMap = {};
+        state.cooldownMap = {};
+        state.beforeTurn = null;
     }
-    const tx = db.transaction(STORE_RUNTIME, 'readonly');
-    const item = await reqToPromise(tx.objectStore(STORE_RUNTIME).get(id));
-    return item ? { ...defaultRuntimeState(id), ...item } : defaultRuntimeState(id);
+    return state;
 }
 
 export async function idbSaveChatRuntimeState(chatId, state) {

@@ -17,7 +17,7 @@ import {
     exportAllSnapshotJson,
     importSnapshotJson,
 } from './engine/storage.js';
-import { runSemanticWorldbookSearch, clearSwipeCache } from './engine/retrieval_engine.js';
+import { runSemanticWorldbookSearch, clearSwipeCache, configuredServices } from './engine/retrieval_engine.js';
 import { canManage, nativeBooks, planNativeScan, withNativeOutcome } from './engine/native.js';
 import { formatPromptPayload } from './engine/injector.js';
 import { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/skill_builder.js';
@@ -28,7 +28,8 @@ const PROMPT_TAG = 'loresense_worldbook';
 
 const DEFAULT_CONFIG = {
     enabled: true,
-    mode: 'local',
+    theme: 'follow',
+    mode: 'auto',
     precision: false,
     reduceNoise: true,
     competeSimilar: true,
@@ -98,6 +99,13 @@ function getConfig() {
         extension_settings[MODULE_NAME] = { ...DEFAULT_CONFIG };
     }
     const cfg = extension_settings[MODULE_NAME];
+    // Old offline users may have saved credentials for manual summary building.
+    // Do not start sending their conversations until they enable retrieval.
+    if (!cfg.mode || cfg.mode === 'local') {
+        cfg.mode = 'auto';
+        cfg.enabled = false;
+        saveSettingsDebounced();
+    }
     // The previous release enabled source-text confirmation by default. Migrate
     // that implicit setting once, while preserving any deliberate toggle made
     // after this revision.
@@ -215,6 +223,10 @@ globalThis.loreSenseGenerateInterceptor = async function (chat, _size, _abort, t
     clearPrompt();
     if (!getConfig().enabled || type === 'quiet') {
         capsuleView?.update({ state: getConfig().enabled ? 'idle' : 'paused' });
+        return;
+    }
+    if (!configuredServices(getConfig()).length) {
+        capsuleView?.update({ state: 'error', error: '请先在设置中配置检索服务' });
         return;
     }
     running = new AbortController();
@@ -357,7 +369,7 @@ function createUiController() {
         async onBuildSkillMeta({ signal = null, onProgress = null } = {}) {
             const cfg = getConfig();
             if (!cfg.llmBase || !cfg.llmModel) {
-                throw new Error('请先在高级配置中填写旁路 LLM 的 Base URL 与 Model');
+                throw new Error('请先在「设置 → 检索服务 → 语言模型」中填写接口地址与模型名');
             }
             const allBooks = await loadAllBooks();
             const enabledSet = new Set(cfg.enabledBookIds || []);

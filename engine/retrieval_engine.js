@@ -6,7 +6,7 @@ import { fetchWithStCorsProxyFallback, isPayloadLimitMessage, isSplittableLimitE
  * 1. Never gate semantic models behind keywords: in decision mode,
  *    EVERY active green-dot entry is evaluated semantically. Keywords act as boost & explicit floor, never gatekeeper.
  * 2. Never truncate individual entry bodies; no artificial small entry count cap.
- * 3. Decision / Rerank / Chat full-catalog gating + zero-dependency local fallback (keyword / sticky / 2-hop / BM25F).
+ * 3. Decision / Rerank / Chat full-catalog gating with lexical and link evidence.
  * 4. Optional timeout circuit breaker (default 0 = unlimited; positive ms honored verbatim) -> ordered fallback; 0ms Swipe cache.
  */
 
@@ -547,16 +547,22 @@ export async function requestDecisionApi(
     }
 }
 
-function resolveEffectiveMode(config = {}) {
-    const raw = String(config.mode || 'auto').trim().toLowerCase();
-    const hasDecision = parseDecisionKeys(config.decisionKeys || config.decisionKey || config.decisionApiKey).length > 0
-        || String(config.decisionBase || config.decisionApiUrl || '').trim();
+export const serviceLabels = { decision: 'Decision', rerank: '重排', llm: '语言模型' };
 
-    if (raw === 'local') return 'local';
-    if (raw !== 'llm' && raw !== 'rerank' && hasDecision) return 'decision';
-    if (raw !== 'llm' && [config.rerankModel, config.rerankBase, config.rerankKey].every(v => String(v || '').trim())) return 'rerank';
-    if (String(config.llmBase || '').trim() && String(config.llmKey || '').trim()) return 'llm';
-    return 'local';
+// Explicit preferences only permit services at or below the selected tier.
+export function configuredServices(config = {}) {
+    const mode = String(config.mode || 'auto').trim().toLowerCase();
+    const tiers = ['decision', 'rerank', 'llm'];
+    const start = mode === 'auto' ? 0 : tiers.indexOf(mode);
+    if (start < 0) return [];
+    const filled = value => Boolean(String(value || '').trim());
+    const ready = {
+        decision: parseDecisionKeys(config.decisionKeys || config.decisionKey || config.decisionApiKey).length > 0
+            || filled(config.decisionBase || config.decisionApiUrl),
+        rerank: [config.rerankModel, config.rerankBase, config.rerankKey].every(filled),
+        llm: [config.llmBase, config.llmKey].every(filled),
+    };
+    return tiers.slice(start).filter(tier => ready[tier]);
 }
 
 function clamp01(val, fallback) {
@@ -652,6 +658,9 @@ export async function runSemanticWorldbookSearch({
     onProgress = null,
     signal = null,
 } = {}) {
+    signal?.throwIfAborted();
+    const [requestedMode, ...backups] = configuredServices(config);
+    if (!requestedMode) throw new Error('请在「设置 → 检索服务」中配置可用的服务。');
     const t0 = Date.now();
     const msgs = Array.isArray(chatMessages) ? chatMessages : Array.isArray(messages) ? messages : [];
     const charName = String(context.charName || context.char || '');
@@ -768,10 +777,9 @@ export async function runSemanticWorldbookSearch({
     const windowFor = e => windows.get(e.scanDepth) || queryBundle;
 
     signal?.throwIfAborted();
-    const requestedMode = resolveEffectiveMode(config);
-    const labels = { decision: 'Decision', rerank: 'Rerank', llm: '旁路模型', local: '纯本地' };
-    let fallbackNote = config.mode === 'decision' && requestedMode !== 'decision'
-        ? 'Decision 未配置 → ' + labels[requestedMode] : '';
+    const labels = serviceLabels;
+    let fallbackNote = config.mode && config.mode !== 'auto' && config.mode !== requestedMode
+        ? labels[config.mode] + ' 未配置 → ' + labels[requestedMode] : '';
     const cfgSig = [
         config.mode, config.rerankBase, config.rerankModel, config.llmBase, config.llmModel,
         config.decisionModel || '',
@@ -800,7 +808,7 @@ export async function runSemanticWorldbookSearch({
     const chatKey = String(context.chatId || runtimeState.chatId || 'default');
     const anchor = runtimeState.reuseAnchor;
     const holding = !config.bypassCache && runtimeState.holdReuse === true &&
-        anchor?.chatId === chatKey &&
+        anchor?.chatId === chatKey && Object.hasOwn(serviceLabels, anchor.mode) &&
         Array.isArray(anchor.hits);
     const held = [];
     if (holding) {
@@ -889,8 +897,6 @@ export async function runSemanticWorldbookSearch({
             const otherTerms = evidence(entry)?.terms.filter(t => !commonTerms.has(t)) || [];
             res.ambiguous = !anchored && otherTerms.length < 2;
         }
-        res.current = res.matched && matchEntryLexical({ ...entry, selective: false }, windowFor(entry).latestUserText,
-            { charName, userName }).matched;
         lexicalMap.set(entry.id, res);
     }
     const eligibleEntries = activeEntries.filter(e => !excludedIds.has(e.id));
@@ -898,7 +904,7 @@ export async function runSemanticWorldbookSearch({
     const stickySet = new Set(activeStickyEntries.map((e) => e.id));
 
     let modeUsed = requestedMode;
-    let strategyUsed = modeUsed === 'local' ? 'local_lexical' : modeUsed;
+    let strategyUsed = modeUsed;
     const report = () => onProgress?.({
         stage: fallbackNote ? 'fallback' : 'engine', ms: Date.now() - t0,
         summary: '世界书初筛 · ' + (fallbackNote || labels[modeUsed]),
@@ -942,7 +948,6 @@ export async function runSemanticWorldbookSearch({
             if (profiles.others.has(entry.id) ||
                 (terms.some(t => commonTerms.has(t)) && terms.filter(t => !commonTerms.has(t)).length < 2)) {
                 evidence(entry).score = bm25 = 0;
-                if (modeUsed === 'local' && !role) continue;
             }
         }
 
@@ -954,12 +959,8 @@ export async function runSemanticWorldbookSearch({
         }
         if (lex?.clue) upsertCandidate(entry, 'clue', 0.81, lex.clue);
         if (role) upsertCandidate(entry, 'speaker', 0.79);
-        if (modeUsed !== 'local') {
-            // Semantic tiers must also consider entries without a lexical match.
-            upsertCandidate(entry, 'semantic', Math.max(bm25, 0.2));
-        } else if (bm25 >= 0.45) {
-            upsertCandidate(entry, 'bm25', bm25 * 0.78);
-        }
+        // Send every eligible entry, including those without a lexical match.
+        upsertCandidate(entry, 'semantic', Math.max(bm25, 0.2));
     }
 
     // Stage 2: expand only the current frontier, without scanning every source against every target.
@@ -1032,7 +1033,7 @@ export async function runSemanticWorldbookSearch({
     let crossfireFloorUsed = null;
     let confirmationThresholdUsed = null;
 
-    while (modeUsed !== 'local' && evaluated.length > 0) {
+    while (evaluated.length > 0) {
         const decisionCfg = {
             ...(modeUsed === 'llm' ? {
                 baseUrl: config.llmBase.trim().replace(/\/(?:chat\/completions|models)\/?$|\/$/i, '') + '/chat/completions',
@@ -1275,62 +1276,17 @@ export async function runSemanticWorldbookSearch({
         } catch (err) {
             roundCtrl.abort(err);
             if (signal?.aborted) throw err;
-            console.warn(`[LoreSense] ${labels[modeUsed]} fallback:`, err?.message || err);
             dropped.length = droppedBeforeDecision;
-            const next = modeUsed === 'decision' ? 'rerank' : modeUsed === 'rerank' ? 'llm' : 'local';
             fallbackNote ||= labels[modeUsed];
-            modeUsed = resolveEffectiveMode({ ...config, mode: next });
-            strategyUsed = modeUsed === 'local' ? 'local_lexical' : modeUsed;
-            fallbackNote += retrievalFailureReason(err) + ' → ' + labels[modeUsed];
+            fallbackNote += ' ' + retrievalFailureReason(err);
+            const next = backups.shift();
+            if (!next) throw new Error(fallbackNote + '，本轮已跳过 LoreSense 检索。', { cause: err });
+            modeUsed = next;
+            fallbackNote += ' → ' + labels[modeUsed];
             report();
         } finally {
             if (signal) signal.removeEventListener('abort', onParentAbort);
         }
-    }
-
-    // Local scoring & filtering (pure local or degraded fallback)
-    if (modeUsed === 'local') {
-        const kept = [];
-        const localFloor = 0.42;
-        for (const c of evaluated) {
-            const localScore = Math.max(
-                c.isExplicit ? (lexicalMap.get(c.id)?.current ? 0.94 : 0.85) : 0,
-                c.isSticky ? 0.8 : 0,
-                c.sources.includes('clue') ? 0.81 : 0,
-                c.sources.includes('speaker') ? 0.79 : 0,
-                c.sources.includes('two_hop') ? Math.min(0.74, c.baseScore) : 0,
-                c.bm25Score * 0.78
-            );
-
-            c.score = Number(Math.min(1, localScore).toFixed(4));
-            c.scores = {
-                rel: Number(Math.max(c.bm25Score, c.isExplicit ? 0.9 : c.baseScore).toFixed(3)),
-                vibe: null,
-                need: null,
-                trigger: c.score,
-            };
-        }
-
-        for (const c of evaluated) {
-            if (!c.isSticky && !c.sources.includes('speaker') && lexicalMap.get(c.id)?.ambiguous) {
-                c.reason = '多条共用关键词「' + c.matchedKeys[0] + '」，缺少其他线索';
-                dropped.push(c);
-                continue;
-            }
-            const pass = c.isSticky || c.isExplicit || c.score >= localFloor;
-            if (pass) {
-                c.reason = c.provenance
-                    || (c.isSticky ? '粘性延续中' : '')
-                    || (c.isExplicit ? `关键词命中(${c.matchedKeys.slice(0, 3).join('/')})` : '')
-                    || (c.sources.includes('speaker') ? '当前回复角色的对话资料 · ' + profiles.active.get(c.id) : '')
-                    || '正文与摘要相关 · ' + evidence(c.entry)?.terms.slice(0, 4).join('、');
-                kept.push(c);
-            } else {
-                c.reason = `未达本地阈值 (${c.score.toFixed(2)} < ${localFloor.toFixed(2)})`;
-                dropped.push(c);
-            }
-        }
-        evaluated = kept;
     }
 
     evaluated.push(...literalOnly, ...held);
